@@ -489,6 +489,8 @@ struct WorkerJob {
     input_dir: PathBuf,
     input_path: PathBuf,
     clock: Arc<Mutex<JobClock>>,
+    /// Shared with the running task. Replay stops requesting a chunk restart once this is set.
+    input_ready: Arc<AtomicBool>,
 }
 
 #[cfg_attr(not(test), allow(dead_code))]
@@ -504,6 +506,7 @@ impl WorkerJob {
             input_dir,
             input_path,
             clock: Arc::new(Mutex::new(JobClock::restore(accumulated, Instant::now()))),
+            input_ready: Arc::new(AtomicBool::new(false)),
         }
     }
 
@@ -1454,6 +1457,7 @@ async fn run_multiplex_job_inner(
     {
         return Ok(outcome);
     }
+    job.input_ready.store(true, Ordering::Release);
     if awaiting_input {
         let _ = output.send(MultiplexOutput::InputReady {
             job_id: job.assignment.job_id.clone(),
@@ -2626,7 +2630,11 @@ fn accept_multiplex_assignment(
             if job.command.send(command).is_err() {
                 return Ok(());
             }
-            job.state.chunk_restart = assignment.transfer.is_none();
+            if job.job.input_ready.load(Ordering::Acquire) {
+                job.state.chunk_restart = false;
+            } else {
+                job.state.chunk_restart = assignment.transfer.is_none();
+            }
             job.job.assignment.transfer = assignment.transfer.clone();
         }
         return Ok(());
@@ -3523,7 +3531,10 @@ fn handle_multiplex_frame(
         }
         WorkerFrame::Push(WorkerPush::Started(started)) => {
             if let Some(job) = jobs.get_mut(&started.transfer_id) {
-                if !job.finished && job.job.assignment.transfer.take().is_some() {
+                if !job.finished
+                    && !job.job.input_ready.load(Ordering::Acquire)
+                    && job.job.assignment.transfer.take().is_some()
+                {
                     job.state.chunk_restart = true;
                 }
                 let _ = job.command.send(JobCommand::TransferStarted(started));
@@ -3707,7 +3718,8 @@ async fn replay_multiplex_jobs(
         if !job.finished
             && !job.command.is_closed()
             && job.job.assignment.transfer.is_none()
-            && (!job.job.input_path().exists() || job.state.chunk_restart)
+            && (!job.job.input_path().exists()
+                || (job.state.chunk_restart && !job.job.input_ready.load(Ordering::Acquire)))
         {
             if job.command.send(websocket_input_restart(&job.job)).is_err() {
                 continue;
@@ -5656,6 +5668,121 @@ mod tests {
         assert!(
             text.contains("transfer_failed") && text.contains("pull_work"),
             "a websocket resend must request chunks while the old HTTP object is still on disk: {text}"
+        );
+        fs::remove_dir_all(root)?;
+        Ok(())
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn ready_input_is_not_replaced_by_a_later_chunk_stream() -> Result<()> {
+        let job_id = format!("ready-input-started-{}", std::process::id());
+        let root = worker_job_input_dir(&job_id);
+        let _ = fs::remove_dir_all(&root);
+        let job = http_download_job(&job_id, root.clone(), 8, "http://127.0.0.1/movie.mkv");
+        fs::create_dir_all(&root)?;
+        fs::write(job.input_path(), b"old-body")?;
+        job.input_ready.store(true, Ordering::Release);
+        let (command, _commands) = mpsc::unbounded_channel();
+        let mut jobs = HashMap::from([(
+            job_id.clone(),
+            MultiplexJob {
+                job: job.clone(),
+                command,
+                state: WorkerJobReportState::default(),
+                finished: false,
+                cancelling: false,
+                replacement: None,
+            },
+        )]);
+        let mut pending = HashMap::new();
+        let mut no_work = HashMap::new();
+        let mut pending_acks = HashMap::new();
+        let mut scheduler = WorkScheduler::new(std::num::NonZeroUsize::new(1).expect("nonzero"));
+        let (output, _) = mpsc::unbounded_channel();
+        let mut completed_pulls = 0;
+        handle_multiplex_frame(
+            Ok(WorkerFrame::Push(WorkerPush::Started(started_payload(
+                &job,
+            )))),
+            &mut jobs,
+            &mut pending,
+            &mut no_work,
+            &mut pending_acks,
+            &mut scheduler,
+            &output,
+            &mut completed_pulls,
+            None,
+        )?;
+
+        let frames = replay_frames(&jobs).await?;
+        let text = frames.join("\n");
+        assert!(
+            frames.iter().all(|frame| {
+                !frame.contains("transfer_failed") && !frame.contains("pull_work")
+            }),
+            "a chunk stream after the input is ready must not be requested again: {text}"
+        );
+        assert!(
+            jobs.get(&job_id)
+                .is_some_and(|job| job.job.assignment.transfer.is_some()),
+            "a late chunk stream leaves the stored HTTP transfer in place"
+        );
+        fs::remove_dir_all(root)?;
+        Ok(())
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn websocket_resend_after_ready_input_does_not_request_chunks() -> Result<()> {
+        let job_id = format!("ready-input-resend-{}", std::process::id());
+        let root = worker_job_input_dir(&job_id);
+        let _ = fs::remove_dir_all(&root);
+        let job = http_download_job(&job_id, root.clone(), 8, "http://127.0.0.1/movie.mkv");
+        fs::create_dir_all(&root)?;
+        fs::write(job.input_path(), b"old-body")?;
+        job.input_ready.store(true, Ordering::Release);
+        let (command, _commands) = mpsc::unbounded_channel();
+        let mut jobs = HashMap::from([(
+            job_id.clone(),
+            MultiplexJob {
+                job: job.clone(),
+                command,
+                state: WorkerJobReportState {
+                    chunk_restart: true,
+                    ..WorkerJobReportState::default()
+                },
+                finished: false,
+                cancelling: false,
+                replacement: None,
+            },
+        )]);
+        let mut pending =
+            HashMap::from([("15".into(), (JobKind::CrfSearch, Some(job_id.clone())))]);
+        let mut assignment = job.assignment.clone();
+        assignment.transfer = None;
+        let mut no_work = HashMap::new();
+        let mut pending_acks = HashMap::new();
+        let mut scheduler = WorkScheduler::new(std::num::NonZeroUsize::new(1).expect("nonzero"));
+        let (output, _) = mpsc::unbounded_channel();
+        let mut completed_pulls = 0;
+        handle_multiplex_frame(
+            Ok(WorkerFrame::Text(pull_assignment_reply(15, assignment))),
+            &mut jobs,
+            &mut pending,
+            &mut no_work,
+            &mut pending_acks,
+            &mut scheduler,
+            &output,
+            &mut completed_pulls,
+            None,
+        )?;
+
+        let frames = replay_frames(&jobs).await?;
+        let text = frames.join("\n");
+        assert!(
+            frames
+                .iter()
+                .all(|frame| !frame.contains("transfer_failed") && !frame.contains("pull_work")),
+            "a websocket resend after the input is ready must not be requested again: {text}"
         );
         fs::remove_dir_all(root)?;
         Ok(())
