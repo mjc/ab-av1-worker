@@ -761,6 +761,9 @@ struct WorkerJobReportState {
     #[serde(skip_serializing_if = "Option::is_none")]
     crf_completed: Option<CrfSearchCompletedPayload>,
     crf_results: Vec<CrfSearchResultPayload>,
+    /// Chunks replaced the HTTP download and have not arrived. Reconnect still asks while the old file is on disk.
+    #[serde(skip)]
+    chunk_restart: bool,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -1116,6 +1119,10 @@ enum MultiplexOutput {
     RequestInputResend {
         job_id: String,
     },
+    /// Input phase finished, so a chunk restart no longer applies.
+    InputReady {
+        job_id: String,
+    },
 }
 
 struct MultiplexJob {
@@ -1423,6 +1430,7 @@ async fn run_multiplex_job_inner(
         });
     }
 
+    let awaiting_input = matches!(phase, WorkerJobPhase::AwaitingInput(_));
     if matches!(phase, WorkerJobPhase::AwaitingInput(InputDelivery::Http)) {
         let transfer = job
             .assignment
@@ -1445,6 +1453,11 @@ async fn run_multiplex_job_inner(
         && let Some(outcome) = receive_multiplex_input(job, commands, output).await?
     {
         return Ok(outcome);
+    }
+    if awaiting_input {
+        let _ = output.send(MultiplexOutput::InputReady {
+            job_id: job.assignment.job_id.clone(),
+        });
     }
 
     let probe = match probe_multiplex_input(job, commands, output).await? {
@@ -1677,6 +1690,8 @@ async fn download_http_once(
     progress.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
     tokio::pin!(copy);
     let mut paused = start_paused;
+    // Hold a finished copy while the job is paused. Resume is what lets probe start.
+    let mut finished_copy = false;
     loop {
         tokio::select! {
             biased;
@@ -1685,13 +1700,20 @@ async fn download_http_once(
                     if let Some(outcome) =
                         apply_transfer_control(job, &control, output, &gate, &mut paused)?
                     {
-                        let _ = (&mut copy).await;
+                        if !finished_copy {
+                            let _ = (&mut copy).await;
+                        }
                         return Ok(InputStep::Done(Some(outcome)));
+                    }
+                    if finished_copy && !paused {
+                        return Ok(InputStep::Done(None));
                     }
                 }
                 Some(JobCommand::Cancel(cancel)) => {
                     gate.set(ControlState::Stopped);
-                    let _ = (&mut copy).await;
+                    if !finished_copy {
+                        let _ = (&mut copy).await;
+                    }
                     bail!("worker job {} canceled: {}", cancel.job_id, cancel.reason);
                 }
                 Some(JobCommand::TransferChunk(_)) => {}
@@ -1700,7 +1722,9 @@ async fn download_http_once(
                     size_bytes,
                 }) => {
                     gate.set(ControlState::Stopped);
-                    let _ = (&mut copy).await;
+                    if !finished_copy {
+                        let _ = (&mut copy).await;
+                    }
                     let _ = fs::remove_file(&part_path);
                     let _ = fs::remove_file(&input_path);
                     return Ok(InputStep::Http {
@@ -1711,7 +1735,9 @@ async fn download_http_once(
                 }
                 Some(JobCommand::TransferStarted(started)) => {
                     gate.set(ControlState::Stopped);
-                    let _ = (&mut copy).await;
+                    if !finished_copy {
+                        let _ = (&mut copy).await;
+                    }
                     let _ = fs::remove_file(&part_path);
                     let _ = fs::remove_file(&input_path);
                     return Ok(InputStep::Websocket {
@@ -1721,12 +1747,16 @@ async fn download_http_once(
                 }
                 Some(JobCommand::TransferFailed(failure)) => {
                     gate.set(ControlState::Stopped);
-                    let _ = (&mut copy).await;
+                    if !finished_copy {
+                        let _ = (&mut copy).await;
+                    }
                     bail!("worker input transfer failed for job {} at {:?}: {}", failure.job_id, failure.stage, failure.reason);
                 }
                 None => {
                     gate.set(ControlState::Stopped);
-                    let _ = (&mut copy).await;
+                    if !finished_copy {
+                        let _ = (&mut copy).await;
+                    }
                     bail!("worker command channel closed while downloading input");
                 }
             },
@@ -1746,9 +1776,13 @@ async fn download_http_once(
                     "transfer_progress",
                 );
             },
-            result = &mut copy => {
+            result = &mut copy, if !finished_copy => {
                 result.context("join HTTP worker input download task")??;
-                return Ok(InputStep::Done(None));
+                if paused {
+                    finished_copy = true;
+                } else {
+                    return Ok(InputStep::Done(None));
+                }
             }
         }
     }
@@ -2592,6 +2626,7 @@ fn accept_multiplex_assignment(
             if job.command.send(command).is_err() {
                 return Ok(());
             }
+            job.state.chunk_restart = assignment.transfer.is_none();
             job.job.assignment.transfer = assignment.transfer.clone();
         }
         return Ok(());
@@ -3126,6 +3161,9 @@ fn handle_multiplex_output_offline(
             }
         }
         MultiplexOutput::RequestInputResend { .. } => {}
+        MultiplexOutput::InputReady { job_id } => {
+            note_multiplex_input_ready(jobs, &job_id);
+        }
     }
     pending.retain(|_, (_, resend)| {
         resend
@@ -3301,6 +3339,16 @@ async fn handle_multiplex_output(
             };
             Ok(request_multiplex_input_resend(worker, job, pending, pending_acks).await)
         }
+        MultiplexOutput::InputReady { job_id } => {
+            note_multiplex_input_ready(jobs, &job_id);
+            Ok(true)
+        }
+    }
+}
+
+fn note_multiplex_input_ready(jobs: &mut HashMap<String, MultiplexJob>, job_id: &str) {
+    if let Some(job) = jobs.get_mut(job_id) {
+        job.state.chunk_restart = false;
     }
 }
 
@@ -3475,8 +3523,8 @@ fn handle_multiplex_frame(
         }
         WorkerFrame::Push(WorkerPush::Started(started)) => {
             if let Some(job) = jobs.get_mut(&started.transfer_id) {
-                if !job.finished {
-                    job.job.assignment.transfer = None;
+                if !job.finished && job.job.assignment.transfer.take().is_some() {
+                    job.state.chunk_restart = true;
                 }
                 let _ = job.command.send(JobCommand::TransferStarted(started));
             }
@@ -3658,8 +3706,8 @@ async fn replay_multiplex_jobs(
         }
         if !job.finished
             && !job.command.is_closed()
-            && !job.job.input_path().exists()
             && job.job.assignment.transfer.is_none()
+            && (!job.job.input_path().exists() || job.state.chunk_restart)
         {
             if job.command.send(websocket_input_restart(&job.job)).is_err() {
                 continue;
@@ -5478,6 +5526,138 @@ mod tests {
             text.contains("transfer_failed") && text.contains("pull_work"),
             "reconnect must request the chunk stream that replaced the HTTP download: {text}"
         );
+        Ok(())
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn chunk_stream_restarts_while_the_http_file_remains() -> Result<()> {
+        let job_id = format!("chunk-restart-file-{}", std::process::id());
+        let root = worker_job_input_dir(&job_id);
+        let _ = fs::remove_dir_all(&root);
+        let job = http_download_job(&job_id, root.clone(), 8, "http://127.0.0.1/movie.mkv");
+        fs::create_dir_all(&root)?;
+        fs::write(job.input_path(), b"old-body")?;
+        let (command, _commands) = mpsc::unbounded_channel();
+        let mut jobs = HashMap::from([(
+            job_id.clone(),
+            MultiplexJob {
+                job: job.clone(),
+                command,
+                state: WorkerJobReportState::default(),
+                finished: false,
+                cancelling: false,
+                replacement: None,
+            },
+        )]);
+        let mut pending = HashMap::new();
+        let mut no_work = HashMap::new();
+        let mut pending_acks = HashMap::new();
+        let mut scheduler = WorkScheduler::new(std::num::NonZeroUsize::new(1).expect("nonzero"));
+        let (output, _) = mpsc::unbounded_channel();
+        let mut completed_pulls = 0;
+
+        assert!(handle_multiplex_frame(
+            Ok(WorkerFrame::Push(WorkerPush::Started(started_payload(
+                &job
+            )))),
+            &mut jobs,
+            &mut pending,
+            &mut no_work,
+            &mut pending_acks,
+            &mut scheduler,
+            &output,
+            &mut completed_pulls,
+            None,
+        )?);
+        assert!(
+            jobs.get(&job_id)
+                .is_some_and(|job| job.job.assignment.transfer.is_none()),
+            "a chunk stream clears the stored HTTP transfer"
+        );
+
+        let frames = replay_frames(&jobs).await?;
+        let text = frames.join("\n");
+        assert!(
+            text.contains("transfer_failed") && text.contains("pull_work"),
+            "reconnect must request chunks while the replaced HTTP object is still on disk: {text}"
+        );
+        let again = replay_frames(&jobs).await?;
+        let again_text = again.join("\n");
+        assert!(
+            again_text.contains("transfer_failed") && again_text.contains("pull_work"),
+            "a later reconnect must request the same chunk stream until the new input is ready: {again_text}"
+        );
+        handle_multiplex_output_offline(
+            MultiplexOutput::InputReady {
+                job_id: job_id.clone(),
+            },
+            &mut jobs,
+            &mut pending,
+            &mut scheduler,
+            &output,
+            None,
+        )?;
+        let ready = replay_frames(&jobs).await?;
+        let ready_text = ready.join("\n");
+        assert!(
+            ready
+                .iter()
+                .all(|frame| !frame.contains("transfer_failed") && !frame.contains("pull_work")),
+            "the chunk restart ends once the new input is ready: {ready_text}"
+        );
+        assert_eq!(fs::read(job.input_path())?, b"old-body");
+        fs::remove_dir_all(root)?;
+        Ok(())
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn websocket_resend_requests_chunks_while_the_http_file_remains() -> Result<()> {
+        let job_id = format!("ws-resend-file-{}", std::process::id());
+        let root = worker_job_input_dir(&job_id);
+        let _ = fs::remove_dir_all(&root);
+        let job = http_download_job(&job_id, root.clone(), 8, "http://127.0.0.1/movie.mkv");
+        fs::create_dir_all(&root)?;
+        fs::write(job.input_path(), b"old-body")?;
+        let (command, _commands) = mpsc::unbounded_channel();
+        let mut jobs = HashMap::from([(
+            job_id.clone(),
+            MultiplexJob {
+                job: job.clone(),
+                command,
+                state: WorkerJobReportState::default(),
+                finished: false,
+                cancelling: false,
+                replacement: None,
+            },
+        )]);
+        let mut pending =
+            HashMap::from([("14".into(), (JobKind::CrfSearch, Some(job_id.clone())))]);
+        let mut assignment = job.assignment.clone();
+        assignment.transfer = None;
+        let mut no_work = HashMap::new();
+        let mut pending_acks = HashMap::new();
+        let mut scheduler = WorkScheduler::new(std::num::NonZeroUsize::new(1).expect("nonzero"));
+        let (output, _) = mpsc::unbounded_channel();
+        let mut completed_pulls = 0;
+        handle_multiplex_frame(
+            Ok(WorkerFrame::Text(pull_assignment_reply(14, assignment))),
+            &mut jobs,
+            &mut pending,
+            &mut no_work,
+            &mut pending_acks,
+            &mut scheduler,
+            &output,
+            &mut completed_pulls,
+            None,
+        )?;
+
+        let frames = replay_frames(&jobs).await?;
+        let text = frames.join("\n");
+        assert!(
+            text.contains("transfer_failed") && text.contains("pull_work"),
+            "a websocket resend must request chunks while the old HTTP object is still on disk: {text}"
+        );
+        fs::remove_dir_all(root)?;
         Ok(())
     }
 
@@ -8720,6 +8900,99 @@ mod tests {
         assert!(!root.join(".ab-av1-http.part").exists());
         fs::remove_dir_all(root)?;
         Ok(true)
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn paused_finished_http_copy_stays_in_input() -> Result<()> {
+        let body = b"old-body".to_vec();
+        let job_id = format!("pause-finished-http-{}", std::process::id());
+        let root = worker_job_input_dir(&job_id);
+        let _ = fs::remove_dir_all(&root);
+        let accepted = Arc::new(AtomicBool::new(false));
+        let accepted_on_request = Arc::clone(&accepted);
+        let server = HttpFixture::spawn_held(body.clone(), move || {
+            accepted_on_request.store(true, Ordering::Release);
+        });
+        let job = http_download_job(&job_id, root.clone(), body.len() as u64, &server.url());
+        let input_path = job.input_path().to_path_buf();
+        let (command, mut commands) = mpsc::unbounded_channel();
+        let (output, _) = mpsc::unbounded_channel();
+        let transfer = job
+            .assignment
+            .transfer
+            .clone()
+            .expect("original HTTP transfer");
+        let download = download_multiplex_input(
+            &job,
+            &transfer,
+            body.len() as u64,
+            &mut commands,
+            &output,
+            false,
+        );
+        tokio::pin!(download);
+        let deadline = Instant::now() + Duration::from_secs(2);
+        loop {
+            if accepted.load(Ordering::Acquire) {
+                break;
+            }
+            if Instant::now() >= deadline {
+                anyhow::bail!("HTTP download never reached the held response");
+            }
+            tokio::select! {
+                biased;
+                _ = tokio::time::sleep(Duration::from_millis(1)) => {}
+                finished = &mut download => {
+                    let _ = finished;
+                    anyhow::bail!("download finished before the response was held");
+                }
+            }
+        }
+        let waiter_path = input_path.clone();
+        let waiter_command = command.clone();
+        let waiter_job_id = job.assignment.job_id.clone();
+        let waiter = std::thread::spawn(move || {
+            let deadline = Instant::now() + Duration::from_secs(2);
+            while !waiter_path.exists() {
+                if Instant::now() >= deadline {
+                    return false;
+                }
+                std::thread::sleep(Duration::from_millis(1));
+            }
+            waiter_command
+                .send(JobCommand::Control(ControlPayload {
+                    action: ControlAction::Pause,
+                    video_id: Some(123),
+                    job_id: Some(waiter_job_id),
+                    command_id: Some("pause-finished-copy".into()),
+                }))
+                .is_ok()
+        });
+        // The runtime stays blocked in this join, so the download is not polled
+        // again until the finished copy and the pause are both ready.
+        server.release();
+        let sent = waiter.join().expect("pause waiter");
+        assert!(sent, "finished copy never appeared for the pause");
+        assert!(
+            tokio::time::timeout(Duration::from_millis(50), &mut download)
+                .await
+                .is_err(),
+            "a pause accepted after the copy finished must keep the job in the input phase"
+        );
+
+        command.send(JobCommand::Control(ControlPayload {
+            action: ControlAction::Resume,
+            video_id: Some(123),
+            job_id: Some(job.assignment.job_id.clone()),
+            command_id: Some("resume-finished-copy".into()),
+        }))?;
+        let received = tokio::time::timeout(Duration::from_secs(2), &mut download)
+            .await
+            .expect("resume must let the finished copy complete")?;
+        assert_eq!(received, None);
+        assert_eq!(fs::read(&input_path)?, body);
+        fs::remove_dir_all(root)?;
+        Ok(())
     }
 
     #[tokio::test(flavor = "current_thread")]
