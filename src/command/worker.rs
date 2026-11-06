@@ -3,9 +3,9 @@ use crate::command::worker_protocol::{
     ClientFrame, ControlAction, ControlPayload, ControlState, ControlStatePayload,
     CrfSearchCompletedPayload, CrfSearchProgressPayload, CrfSearchResultPayload,
     EncodeCompletedPayload, EncodeProgressPayload, ErrorReplyPayload, FailureReportPayload,
-    HeartbeatPayload, JobKind, JobTimingPayload, PullWorkPayload, ReplyBody, ServerPushFrame,
-    ServerReply, TransferFailurePayload, TransferProgressPayload, TransferStage,
-    TransferStartedPayload, WorkStatus,
+    HeartbeatPayload, JobAssignedPayload, JobKind, JobTimingPayload, PullWorkPayload, ReplyBody,
+    ServerPushFrame, ServerReply, TransferFailurePayload, TransferProgressPayload, TransferSpec,
+    TransferStage, TransferStartedPayload, WorkStatus,
 };
 use crate::command::worker_timing::JobClock;
 use crate::command::worker_transfer::{Chunk, ChunkReceiver};
@@ -611,12 +611,20 @@ impl WorkerJob {
             return None;
         }
 
-        self.assignment
-            .encode_args
-            .windows(2)
-            .find(|args| args[0] == "--output" || args[0] == "-o")
-            .and_then(|args| Path::new(&args[1]).file_name())
-            .map(|name| self.input_dir.join(name))
+        if let Some(value) = flagged_arg(&self.assignment.encode_args, &["--output", "-o"]) {
+            return Path::new(value)
+                .file_name()
+                .map(|name| self.input_dir.join(name));
+        }
+
+        // Cleanup has no probe, so an omitted --output keeps the non-image default beside the input.
+        let encoder_name =
+            flagged_arg(&self.assignment.encode_args, &["--encoder", "-e"]).unwrap_or("libsvtav1");
+        let encoder: crate::command::args::Encoder = encoder_name.parse().ok()?;
+        let file_name = encode::default_output_name(self.input_path(), &encoder, false)
+            .file_name()?
+            .to_owned();
+        Some(self.input_dir.join(file_name))
     }
 
     fn progress_payload(
@@ -788,6 +796,15 @@ impl PendingJob {
             return Ok(());
         }
 
+        self.open_receiver(chunk_size_bytes)
+    }
+
+    fn restart_receiver(&mut self, chunk_size_bytes: u64) -> Result<()> {
+        self.receiver.take();
+        self.open_receiver(chunk_size_bytes)
+    }
+
+    fn open_receiver(&mut self, chunk_size_bytes: u64) -> Result<()> {
         let input_path = self.job.input_path().to_path_buf();
         let input_dir = self.job.input_dir.clone();
         let size_bytes = self.job.assignment.size_bytes;
@@ -895,6 +912,12 @@ impl PendingJob {
         }
         Ok(())
     }
+}
+
+fn flagged_arg<'a>(args: &'a [String], flags: &[&str]) -> Option<&'a str> {
+    args.windows(2)
+        .find(|pair| flags.contains(&pair[0].as_str()))
+        .map(|pair| pair[1].as_str())
 }
 
 fn heartbeat_payload(path: &Path, active_video_id: Option<u64>) -> HeartbeatPayload {
@@ -1070,6 +1093,10 @@ type WorkerReader = SplitStream<WorkerSocket>;
 enum JobCommand {
     TransferStarted(TransferStartedPayload),
     TransferChunk(TransferChunk),
+    ReplaceHttpInput {
+        transfer: TransferSpec,
+        size_bytes: u64,
+    },
     TransferFailed(TransferFailurePayload),
     Control(ControlPayload),
     Cancel(CancelPayload),
@@ -1095,6 +1122,9 @@ struct MultiplexJob {
     command: UnboundedSender<JobCommand>,
     state: WorkerJobReportState,
     finished: bool,
+    /// The coordinator discarded this attempt. The id stays reserved until its task finishes.
+    cancelling: bool,
+    replacement: Option<JobAssignedPayload>,
 }
 
 #[derive(Debug, Clone)]
@@ -1393,7 +1423,21 @@ async fn run_multiplex_job_inner(
     }
 
     if matches!(phase, WorkerJobPhase::AwaitingInput(InputDelivery::Http)) {
-        if let Some(outcome) = download_multiplex_input(job, commands, output).await? {
+        let transfer = job
+            .assignment
+            .transfer
+            .as_ref()
+            .context("HTTP input transfer metadata missing")?;
+        if let Some(outcome) = download_multiplex_input(
+            job,
+            transfer,
+            job.assignment.size_bytes,
+            commands,
+            output,
+            false,
+        )
+        .await?
+        {
             return Ok(outcome);
         }
     } else if matches!(phase, WorkerJobPhase::AwaitingInput(_))
@@ -1460,7 +1504,11 @@ where
                     }
                     bail!("worker job {} canceled: {}", cancel.job_id, cancel.reason);
                 }
-                Some(JobCommand::TransferStarted(_) | JobCommand::TransferChunk(_)) => {}
+                Some(
+                    JobCommand::TransferStarted(_)
+                    | JobCommand::TransferChunk(_)
+                    | JobCommand::ReplaceHttpInput { .. },
+                ) => {}
                 Some(JobCommand::TransferFailed(failure)) => {
                     bail!("worker input transfer failed for job {} at {:?}: {}", failure.job_id, failure.stage, failure.reason);
                 }
@@ -1478,14 +1526,13 @@ where
 
 async fn download_multiplex_input(
     job: &WorkerJob,
+    transfer: &TransferSpec,
+    expected_size: u64,
     commands: &mut UnboundedReceiver<JobCommand>,
     output: &UnboundedSender<MultiplexOutput>,
+    start_paused: bool,
 ) -> Result<Option<WorkerJobOutcome>> {
-    let transfer = job
-        .assignment
-        .transfer
-        .clone()
-        .context("HTTP input transfer metadata missing")?;
+    let transfer = transfer.clone();
     let parent = job
         .input_path()
         .parent()
@@ -1494,9 +1541,11 @@ async fn download_multiplex_input(
     let part_path = parent.join(".ab-av1-http.part");
     let input_path = job.input_path().to_path_buf();
     let job_id = job.assignment.job_id.clone();
-    let expected_size = job.assignment.size_bytes;
     let received = Arc::new(AtomicU64::new(0));
     let gate = Arc::new(TransferGate::running());
+    if start_paused {
+        gate.set(ControlState::Paused);
+    }
     let copy_received = Arc::clone(&received);
     let copy_gate = Arc::clone(&gate);
     let copy_job_id = job_id.clone();
@@ -1553,7 +1602,7 @@ async fn download_multiplex_input(
     let mut progress = tokio::time::interval(HTTP_TRANSFER_PROGRESS_INTERVAL);
     progress.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
     tokio::pin!(copy);
-    let mut paused = false;
+    let mut paused = start_paused;
     loop {
         tokio::select! {
             _ = progress.tick() => {
@@ -1590,7 +1639,11 @@ async fn download_multiplex_input(
                     let _ = (&mut copy).await;
                     bail!("worker job {} canceled: {}", cancel.job_id, cancel.reason);
                 }
-                Some(JobCommand::TransferStarted(_) | JobCommand::TransferChunk(_)) => {}
+                Some(
+                    JobCommand::TransferStarted(_)
+                    | JobCommand::TransferChunk(_)
+                    | JobCommand::ReplaceHttpInput { .. },
+                ) => {}
                 Some(JobCommand::TransferFailed(failure)) => {
                     gate.set(ControlState::Stopped);
                     let _ = (&mut copy).await;
@@ -1648,6 +1701,21 @@ async fn receive_multiplex_input(
                         return Ok(Some(outcome));
                     }
                 }
+                Some(JobCommand::ReplaceHttpInput {
+                    transfer,
+                    size_bytes,
+                }) => {
+                    pending.receiver.take();
+                    return download_multiplex_input(
+                        job,
+                        &transfer,
+                        size_bytes,
+                        commands,
+                        output,
+                        paused,
+                    )
+                    .await;
+                }
                 Some(JobCommand::TransferFailed(failure)) => {
                     bail!("worker input transfer failed for job {} at {:?}: {}", failure.job_id, failure.stage, failure.reason);
                 }
@@ -1664,7 +1732,7 @@ fn apply_input_command(
 ) -> Result<bool> {
     match command {
         JobCommand::TransferStarted(started) => {
-            pending.ensure_receiver(started.chunk_size_bytes)?;
+            pending.restart_receiver(started.chunk_size_bytes)?;
         }
         JobCommand::TransferChunk(chunk) => {
             let chunk_index = chunk.chunk_index;
@@ -1692,7 +1760,7 @@ fn apply_input_command(
                 failure.reason
             );
         }
-        JobCommand::Cancel(_) | JobCommand::Control(_) => {
+        JobCommand::ReplaceHttpInput { .. } | JobCommand::Cancel(_) | JobCommand::Control(_) => {
             unreachable!("only input transfer commands are deferred")
         }
     }
@@ -1754,7 +1822,11 @@ async fn run_multiplex_crf_inner(
                         return Ok(outcome);
                     }
                 }
-               Some(JobCommand::TransferStarted(_) | JobCommand::TransferChunk(_)) => {}
+               Some(
+                    JobCommand::TransferStarted(_)
+                    | JobCommand::TransferChunk(_)
+                    | JobCommand::ReplaceHttpInput { .. },
+                ) => {}
                 Some(JobCommand::TransferFailed(failure)) => {
                     bail!("worker input transfer failed for job {} at {:?}: {}", failure.job_id, failure.stage, failure.reason);
                 }
@@ -1936,7 +2008,11 @@ async fn run_multiplex_encode_inner(
                         return Ok(outcome);
                     }
                 }
-                Some(JobCommand::TransferStarted(_) | JobCommand::TransferChunk(_)) => {}
+                Some(
+                    JobCommand::TransferStarted(_)
+                    | JobCommand::TransferChunk(_)
+                    | JobCommand::ReplaceHttpInput { .. },
+                ) => {}
                 Some(JobCommand::TransferFailed(failure)) => {
                     bail!("worker input transfer failed for job {} at {:?}: {}", failure.job_id, failure.stage, failure.reason);
                 }
@@ -2089,7 +2165,11 @@ async fn upload_multiplex_output(
                     let _ = (&mut upload).await;
                     bail!("worker job {} canceled: {}", cancel.job_id, cancel.reason);
                 }
-               Some(JobCommand::TransferStarted(_) | JobCommand::TransferChunk(_)) => {}
+               Some(
+                    JobCommand::TransferStarted(_)
+                    | JobCommand::TransferChunk(_)
+                    | JobCommand::ReplaceHttpInput { .. },
+                ) => {}
                 Some(JobCommand::TransferFailed(failure)) => {
                     bail!("worker input transfer failed for job {} at {:?}: {}", failure.job_id, failure.stage, failure.reason);
                 }
@@ -2309,6 +2389,141 @@ fn build_worker_job(
                 .unwrap_or_else(|| worker_job_input_path(&input_dir, &assignment))
         })?;
     Ok(WorkerJob::new(assignment, input_dir, input_path))
+}
+
+fn websocket_input_restart(job: &WorkerJob) -> JobCommand {
+    let chunk_size = job.assignment.chunk_size_bytes.max(1);
+    JobCommand::TransferStarted(TransferStartedPayload {
+        chunk_size_bytes: chunk_size,
+        size_bytes: job.assignment.size_bytes,
+        source_name: job.assignment.source_name.clone(),
+        status: job.assignment.status.as_str().into(),
+        total_bytes: job.assignment.size_bytes,
+        total_chunks: job.assignment.size_bytes.div_ceil(chunk_size),
+        transfer_id: job.assignment.job_id.clone(),
+        video_id: job.assignment.video_id,
+    })
+}
+
+fn input_replacement_command(job: &WorkerJob, assignment: &JobAssignedPayload) -> JobCommand {
+    match assignment.transfer.clone() {
+        Some(transfer) => JobCommand::ReplaceHttpInput {
+            transfer,
+            size_bytes: assignment.size_bytes,
+        },
+        None => {
+            let chunk_size = assignment.chunk_size_bytes.max(1);
+            JobCommand::TransferStarted(TransferStartedPayload {
+                chunk_size_bytes: chunk_size,
+                size_bytes: assignment.size_bytes,
+                source_name: assignment.source_name.clone(),
+                status: assignment.status.as_str().into(),
+                total_bytes: assignment.size_bytes,
+                total_chunks: assignment.size_bytes.div_ceil(chunk_size),
+                transfer_id: job.assignment.job_id.clone(),
+                video_id: job.assignment.video_id,
+            })
+        }
+    }
+}
+
+fn spawn_multiplex_job(
+    assignment: JobAssignedPayload,
+    jobs: &mut HashMap<String, MultiplexJob>,
+    scheduler: &mut WorkScheduler,
+    output: &UnboundedSender<MultiplexOutput>,
+    local_path: Option<&Path>,
+) -> Result<()> {
+    scheduler.record_assignment(assignment.job_type);
+    let job = build_worker_job(assignment, local_path)?;
+    let job_id = job.assignment.job_id.clone();
+    info!(
+        %job_id,
+        video_id = job.assignment.video_id,
+        job_type = ?job.assignment.job_type,
+        source_name = %job.assignment.source_name,
+        "worker job assigned"
+    );
+    let (command, commands) = mpsc::unbounded_channel();
+    let _ = multiplex_event(
+        output,
+        &job_id,
+        ClientEvent::Heartbeat(heartbeat_payload(
+            &job.input_dir,
+            Some(job.assignment.video_id),
+        )),
+        "heartbeat",
+    );
+    tokio::task::spawn_local(run_multiplex_job(job.clone(), commands, output.clone()));
+    jobs.insert(
+        job_id,
+        MultiplexJob {
+            job,
+            command,
+            state: WorkerJobReportState::default(),
+            finished: false,
+            cancelling: false,
+            replacement: None,
+        },
+    );
+    Ok(())
+}
+
+fn accept_multiplex_assignment(
+    assignment: JobAssignedPayload,
+    resend_for: Option<String>,
+    jobs: &mut HashMap<String, MultiplexJob>,
+    scheduler: &mut WorkScheduler,
+    output: &UnboundedSender<MultiplexOutput>,
+    local_path: Option<&Path>,
+) -> Result<()> {
+    if let Some(job_id) = resend_for {
+        if jobs.get(&job_id).is_some_and(|job| job.cancelling) {
+            if let Some(job) = jobs.get_mut(&job_id) {
+                job.replacement = Some(assignment);
+            }
+            return Ok(());
+        }
+        if let Some(job) = jobs.get(&job_id) {
+            let command = input_replacement_command(&job.job, &assignment);
+            job.command
+                .send(command)
+                .map_err(|_| anyhow!("worker input command channel closed"))?;
+        }
+        return Ok(());
+    }
+
+    let job_id = assignment.job_id.clone();
+    if jobs.get(&job_id).is_some_and(|job| job.cancelling) {
+        if let Some(job) = jobs.get_mut(&job_id) {
+            job.replacement = Some(assignment);
+        }
+        return Ok(());
+    }
+    if jobs.contains_key(&job_id) {
+        return Ok(());
+    }
+    spawn_multiplex_job(assignment, jobs, scheduler, output, local_path)
+}
+
+fn release_cancelled_job(
+    job_id: &str,
+    jobs: &mut HashMap<String, MultiplexJob>,
+    pending: &mut HashMap<String, (JobKind, Option<String>)>,
+    scheduler: &mut WorkScheduler,
+    output: &UnboundedSender<MultiplexOutput>,
+    local_path: Option<&Path>,
+) -> Result<bool> {
+    if !jobs.get(job_id).is_some_and(|job| job.cancelling) {
+        return Ok(false);
+    }
+    let replacement = jobs.get_mut(job_id).and_then(|job| job.replacement.take());
+    jobs.remove(job_id);
+    pending.retain(|_, (_, resend)| resend.as_deref() != Some(job_id));
+    if let Some(assignment) = replacement {
+        spawn_multiplex_job(assignment, jobs, scheduler, output, local_path)?;
+    }
+    Ok(true)
 }
 
 fn offered_local_input(
@@ -2555,6 +2770,9 @@ async fn run_multiplexed_worker(
                             &mut jobs,
                             &mut pending,
                             &mut pending_acks,
+                            &mut scheduler,
+                            &output,
+                            config.local_path.as_deref(),
                         ).await?;
                     }
                     frame = worker.next_frame() => {
@@ -2593,7 +2811,14 @@ async fn run_multiplexed_worker(
                     let Some(item) = item else {
                         bail!("multiplexed worker output channel closed");
                     };
-                    handle_multiplex_output_offline(item, &mut jobs, &mut pending)?;
+                    handle_multiplex_output_offline(
+                        item,
+                        &mut jobs,
+                        &mut pending,
+                        &mut scheduler,
+                        &output,
+                        config.local_path.as_deref(),
+                    )?;
                 }
                 _ = reconnect.tick() => {
                     let handshake_timeout = reconnect_handshake_timeout(runtime.offline_job_timeout);
@@ -2633,7 +2858,15 @@ async fn run_multiplexed_worker(
                     }
                 }
                 _ = wait_for_deadline(offline_deadline) => {
-                    expire_offline_jobs(&mut jobs, &mut pending, &mut outputs).await?;
+                    expire_offline_jobs(
+                        &mut jobs,
+                        &mut pending,
+                        &mut outputs,
+                        &mut scheduler,
+                        &output,
+                        config.local_path.as_deref(),
+                    )
+                    .await?;
                     bail!("coordinator unavailable until worker job lease expired");
                 }
             }
@@ -2729,7 +2962,13 @@ async fn expire_offline_jobs(
     jobs: &mut HashMap<String, MultiplexJob>,
     pending: &mut HashMap<String, (JobKind, Option<String>)>,
     outputs: &mut UnboundedReceiver<MultiplexOutput>,
+    scheduler: &mut WorkScheduler,
+    output: &UnboundedSender<MultiplexOutput>,
+    local_path: Option<&Path>,
 ) -> Result<()> {
+    for job in jobs.values_mut() {
+        job.replacement = None;
+    }
     for (job_id, job) in &*jobs {
         if !job.finished {
             job.command
@@ -2746,7 +2985,7 @@ async fn expire_offline_jobs(
             .recv()
             .await
             .context("worker output channel closed while expiring offline jobs")?;
-        handle_multiplex_output_offline(item, jobs, pending)?;
+        handle_multiplex_output_offline(item, jobs, pending, scheduler, output, local_path)?;
     }
 
     for job in jobs.values() {
@@ -2761,6 +3000,9 @@ fn handle_multiplex_output_offline(
     item: MultiplexOutput,
     jobs: &mut HashMap<String, MultiplexJob>,
     pending: &mut HashMap<String, (JobKind, Option<String>)>,
+    scheduler: &mut WorkScheduler,
+    output: &UnboundedSender<MultiplexOutput>,
+    local_path: Option<&Path>,
 ) -> Result<()> {
     match item {
         MultiplexOutput::Event { job_id, event, .. } => {
@@ -2769,6 +3011,9 @@ fn handle_multiplex_output_offline(
             }
         }
         MultiplexOutput::Done { job_id, result } => {
+            if release_cancelled_job(&job_id, jobs, pending, scheduler, output, local_path)? {
+                return Ok(());
+            }
             if let Some(job) = jobs.get_mut(&job_id) {
                 job.finished = true;
                 if let Err(error) = result {
@@ -2859,12 +3104,16 @@ fn next_multiplex_job_type(
         .find(|kind| !occupied(*kind) && !no_work.get(kind).copied().unwrap_or(false))
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn handle_multiplex_output(
     worker: &mut MultiplexedWorker,
     item: Option<MultiplexOutput>,
     jobs: &mut HashMap<String, MultiplexJob>,
     pending: &mut HashMap<String, (JobKind, Option<String>)>,
     pending_acks: &mut HashMap<String, PendingEventAck>,
+    scheduler: &mut WorkScheduler,
+    output: &UnboundedSender<MultiplexOutput>,
+    local_path: Option<&Path>,
 ) -> Result<bool> {
     let Some(item) = item else {
         bail!("multiplexed worker output channel closed");
@@ -2899,6 +3148,9 @@ async fn handle_multiplex_output(
             Ok(send_multiplex_event(worker, event, &job_id, name, pending_acks).await)
         }
         MultiplexOutput::Done { job_id, result } => {
+            if release_cancelled_job(&job_id, jobs, pending, scheduler, output, local_path)? {
+                return Ok(true);
+            }
             let Some(job) = jobs.get_mut(&job_id) else {
                 return Ok(true);
             };
@@ -3085,61 +3337,9 @@ fn handle_multiplex_frame(
                     ServerReply::NoWork(_) => {}
                     ServerReply::JobAssigned(assignment) => {
                         *no_work.entry(job_type).or_insert(false) = false;
-                        if let Some(job_id) = resend_for {
-                            if let Some(job) = jobs.get(&job_id)
-                                && assignment.transfer.is_some()
-                            {
-                                job.command
-                                    .send(JobCommand::TransferStarted(TransferStartedPayload {
-                                        chunk_size_bytes: assignment.chunk_size_bytes,
-                                        size_bytes: assignment.size_bytes,
-                                        source_name: assignment.source_name,
-                                        status: assignment.status.as_str().into(),
-                                        total_bytes: assignment.size_bytes,
-                                        total_chunks: assignment
-                                            .size_bytes
-                                            .div_ceil(assignment.chunk_size_bytes.max(1)),
-                                        transfer_id: job_id,
-                                        video_id: assignment.video_id,
-                                    }))
-                                    .map_err(|_| anyhow!("worker input command channel closed"))?;
-                            }
-                        } else {
-                            scheduler.record_assignment(job_type);
-                            let job = build_worker_job(assignment, local_path)?;
-                            let job_id = job.assignment.job_id.clone();
-                            info!(
-                                %job_id,
-                                video_id = job.assignment.video_id,
-                                job_type = ?job.assignment.job_type,
-                                source_name = %job.assignment.source_name,
-                                "worker job assigned"
-                            );
-                            let (command, commands) = mpsc::unbounded_channel();
-                            let _ = multiplex_event(
-                                output,
-                                &job_id,
-                                ClientEvent::Heartbeat(heartbeat_payload(
-                                    &job.input_dir,
-                                    Some(job.assignment.video_id),
-                                )),
-                                "heartbeat",
-                            );
-                            tokio::task::spawn_local(run_multiplex_job(
-                                job.clone(),
-                                commands,
-                                output.clone(),
-                            ));
-                            jobs.insert(
-                                job_id,
-                                MultiplexJob {
-                                    job,
-                                    command,
-                                    state: WorkerJobReportState::default(),
-                                    finished: false,
-                                },
-                            );
-                        }
+                        accept_multiplex_assignment(
+                            assignment, resend_for, jobs, scheduler, output, local_path,
+                        )?;
                     }
                 }
                 return Ok(true);
@@ -3236,15 +3436,15 @@ fn handle_multiplex_ack(
             .and_then(Value::as_bool)
             .unwrap_or(false)
     {
-        if let Some(job) = jobs.get(&ack.job_id) {
+        if let Some(job) = jobs.get_mut(&ack.job_id) {
             job.command
                 .send(JobCommand::Cancel(CancelPayload {
                     job_id: ack.job_id.clone(),
                     reason: "coordinator discarded stale worker attempt".into(),
                 }))
                 .map_err(|_| anyhow!("worker job command channel closed"))?;
+            job.cancelling = true;
         }
-        jobs.remove(&ack.job_id);
         pending.retain(|_, (_, resend)| resend.as_deref() != Some(&ack.job_id));
         return Ok(());
     }
@@ -3352,11 +3552,13 @@ async fn replay_multiplex_jobs(
         if !replay_multiplex_state(worker, &job.state, job_id, pending_acks).await {
             return false;
         }
-        if !job.job.input_path().exists()
-            && job.job.assignment.transfer.is_none()
-            && !request_multiplex_input_resend(worker, job, pending, pending_acks).await
-        {
-            return false;
+        if !job.job.input_path().exists() && job.job.assignment.transfer.is_none() {
+            if job.command.send(websocket_input_restart(&job.job)).is_err() {
+                return false;
+            }
+            if !request_multiplex_input_resend(worker, job, pending, pending_acks).await {
+                return false;
+            }
         }
     }
     true
@@ -3767,6 +3969,7 @@ fn hex_prefix(bytes: &[u8], max_len: usize) -> String {
 }
 
 fn websocket_connect_error(request_url: &str, error: WsError) -> anyhow::Error {
+    let request_url = redact_websocket_token(request_url);
     match error {
         WsError::Http(response) => {
             let status = response.status();
@@ -3782,6 +3985,21 @@ fn websocket_connect_error(request_url: &str, error: WsError) -> anyhow::Error {
         }
         other => anyhow!("connect websocket {request_url}: {other}"),
     }
+}
+
+fn redact_websocket_token(url: &str) -> String {
+    let Some((path, query)) = url.split_once('?') else {
+        return url.to_string();
+    };
+    let query = query
+        .split('&')
+        .map(|param| match param.split_once('=') {
+            Some((key, _)) if key == "token" => "token=REDACTED".to_string(),
+            _ => param.to_string(),
+        })
+        .collect::<Vec<_>>()
+        .join("&");
+    format!("{path}?{query}")
 }
 
 fn worker_websocket_url(base_url: &str, token: &str) -> Result<String> {
@@ -4556,6 +4774,8 @@ mod tests {
                     ..WorkerJobReportState::default()
                 },
                 finished: true,
+                cancelling: false,
+                replacement: None,
             },
         )]);
         let mut pending = HashMap::new();
@@ -4625,6 +4845,8 @@ mod tests {
                 command,
                 state: WorkerJobReportState::default(),
                 finished: false,
+                cancelling: false,
+                replacement: None,
             },
         )]);
         let mut pending = HashMap::new();
@@ -4645,8 +4867,104 @@ mod tests {
             Ok(JobCommand::Cancel(CancelPayload { ref job_id, .. }))
                 if job_id == "encode-stale"
         ));
-        assert!(!jobs.contains_key("encode-stale"));
+        assert!(jobs.get("encode-stale").is_some_and(|job| job.cancelling));
         Ok(())
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn discarded_attempt_reserves_job_id_until_task_finishes() -> Result<()> {
+        tokio::task::LocalSet::new()
+            .run_until(async {
+                let (output, mut outputs) = mpsc::unbounded_channel();
+                let (command, mut commands) = mpsc::unbounded_channel();
+                let mut jobs = HashMap::from([(
+                    "encode-stale".into(),
+                    MultiplexJob {
+                        job: probe_phase_job("encode-stale"),
+                        command,
+                        state: WorkerJobReportState::default(),
+                        finished: false,
+            cancelling: false,
+            replacement: None,
+                    },
+                )]);
+                let mut pending = HashMap::new();
+
+                handle_multiplex_ack(
+                    &PendingEventAck::new("encode-stale", "job_active"),
+                    &serde_json::json!({
+                        "accepted": false,
+                        "discarded": true,
+                        "reason": "stale_worker_attempt"
+                    }),
+                    &mut jobs,
+                    &mut pending,
+                )?;
+
+                assert!(
+                    jobs.contains_key("encode-stale"),
+                    "a discarded attempt must keep its job id until that task finishes cleanup"
+                );
+                assert!(matches!(
+                    commands.try_recv(),
+                    Ok(JobCommand::Cancel(CancelPayload { ref job_id, .. }))
+                        if job_id == "encode-stale"
+                ));
+
+                pending.insert("4".into(), (JobKind::Encode, None));
+                let mut no_work = HashMap::new();
+                let mut pending_acks = HashMap::new();
+                let mut scheduler =
+                    WorkScheduler::new(std::num::NonZeroUsize::new(1).expect("nonzero"));
+                let mut completed_pulls = 0;
+                let text = pull_assignment_reply(4, encode_assignment("encode-stale", Vec::new()));
+                handle_multiplex_frame(
+                    Ok(WorkerFrame::Text(text)),
+                    &mut jobs,
+                    &mut pending,
+                    &mut no_work,
+                    &mut pending_acks,
+                    &mut scheduler,
+                    &output,
+                    &mut completed_pulls,
+                    None,
+                )?;
+                assert!(
+                    outputs.try_recv().is_err(),
+                    "a replacement must not start while the discarded attempt still owns the job id"
+                );
+
+                handle_multiplex_output_offline(
+                    MultiplexOutput::Done {
+                        job_id: "encode-stale".into(),
+                        result: Err(anyhow!(
+                            "worker job encode-stale canceled: coordinator discarded stale worker attempt"
+                        )),
+                    },
+                    &mut jobs,
+                    &mut pending,
+                    &mut scheduler,
+                    &output,
+                    None,
+                )?;
+                let _ = fs::remove_dir_all(worker_job_input_dir("encode-stale"));
+                assert!(
+                    matches!(
+                        outputs.try_recv(),
+                        Ok(MultiplexOutput::Event {
+                            name: "heartbeat",
+                            ..
+                        })
+                    ),
+                    "the queued attempt starts after the discarded attempt finishes"
+                );
+                assert!(
+                    jobs.get("encode-stale")
+                        .is_some_and(|job| job.state.failure.is_none())
+                );
+                Ok(())
+            })
+            .await
     }
 
     #[test]
@@ -4717,6 +5035,8 @@ mod tests {
                 command: commands,
                 state,
                 finished: true,
+                cancelling: false,
+                replacement: None,
             };
             assert_eq!(terminal_event_name(&job), Some(event_name));
         }
@@ -5189,7 +5509,15 @@ mod tests {
         }))?;
 
         assert_eq!(
-            download_multiplex_input(&job, &mut command_receiver, &output).await?,
+            download_multiplex_input(
+                &job,
+                job.assignment.transfer.as_ref().expect("http transfer"),
+                job.assignment.size_bytes,
+                &mut command_receiver,
+                &output,
+                false,
+            )
+            .await?,
             Some(WorkerJobOutcome::Stopped)
         );
         assert!(matches!(
@@ -5256,7 +5584,15 @@ mod tests {
         let (_commands, mut commands) = mpsc::unbounded_channel();
         let (output, _) = mpsc::unbounded_channel();
         assert_eq!(
-            download_multiplex_input(&job, &mut commands, &output).await?,
+            download_multiplex_input(
+                &job,
+                job.assignment.transfer.as_ref().expect("http transfer"),
+                job.assignment.size_bytes,
+                &mut commands,
+                &output,
+                false,
+            )
+            .await?,
             None
         );
         server.join().expect("HTTP input server")?;
@@ -5853,6 +6189,25 @@ mod tests {
         );
     }
 
+    #[test]
+    fn connect_error_hides_worker_token() {
+        let token = "wk_secret_token_9f3a";
+        let url = worker_websocket_url("https://coordinator.example:443", token).expect("url");
+        let rendered = format!(
+            "{:#}",
+            websocket_connect_error(&url, WsError::ConnectionClosed)
+        );
+
+        assert!(
+            rendered.contains("coordinator.example:443"),
+            "connect errors should still identify the coordinator: {rendered}"
+        );
+        assert!(
+            !rendered.contains(token),
+            "connect errors must not include the worker token: {rendered}"
+        );
+    }
+
     #[tokio::test(flavor = "current_thread")]
     async fn worker_session_joins_announces_and_requests_work() -> Result<()> {
         let coordinator = FakeCoordinator::with_no_work_replies(1).await?;
@@ -6045,6 +6400,8 @@ mod tests {
                     ..WorkerJobReportState::default()
                 },
                 finished: true,
+                cancelling: false,
+                replacement: None,
             },
         )]);
         let mut pending = HashMap::new();
@@ -6654,7 +7011,7 @@ mod tests {
                 );
                 let (output, mut outputs) = mpsc::unbounded_channel();
                 let (command, commands) = mpsc::unbounded_channel();
-                tokio::task::spawn_local(run_multiplex_job(job.clone(), commands, output));
+                tokio::task::spawn_local(run_multiplex_job(job.clone(), commands, output.clone()));
                 let mut jobs = HashMap::from([(
                     job_id,
                     MultiplexJob {
@@ -6662,11 +7019,23 @@ mod tests {
                         command,
                         state: WorkerJobReportState::default(),
                         finished: false,
+                        cancelling: false,
+                        replacement: None,
                     },
                 )]);
                 let mut pending = HashMap::new();
 
-                expire_offline_jobs(&mut jobs, &mut pending, &mut outputs).await?;
+                let mut scheduler =
+                    WorkScheduler::new(std::num::NonZeroUsize::new(1).expect("nonzero"));
+                expire_offline_jobs(
+                    &mut jobs,
+                    &mut pending,
+                    &mut outputs,
+                    &mut scheduler,
+                    &output,
+                    None,
+                )
+                .await?;
 
                 assert!(jobs.is_empty());
                 assert!(!root.exists());
@@ -6716,6 +7085,103 @@ mod tests {
 
         assert!(!input_path.exists());
         assert!(output_path.exists());
+        fs::remove_dir_all(root)?;
+        Ok(())
+    }
+
+    #[test]
+    fn completed_local_encode_without_output_flag_preserves_default_file() -> Result<()> {
+        let job_id = format!("cleanup-default-output-{}", std::process::id());
+        let root = worker_job_input_dir(&job_id);
+        let _ = fs::remove_dir_all(&root);
+        let input_path = root.join("movie.mkv");
+        let output_path = root.join("movie.av1.mkv");
+        let scratch = root.join("scratch.txt");
+        fs::create_dir_all(&root)?;
+        fs::write(&input_path, b"input")?;
+        fs::write(&output_path, b"output")?;
+        fs::write(&scratch, b"scratch")?;
+        let job = local_encode_job(
+            &job_id,
+            root.clone(),
+            input_path.clone(),
+            vec!["encode".into(), "--input".into(), "movie.mkv".into()],
+            None,
+        );
+
+        cleanup_multiplex_worker_input(&job, &Ok(WorkerJobOutcome::Completed))?;
+
+        assert!(!input_path.exists());
+        assert!(!scratch.exists());
+        assert_eq!(fs::read(&output_path)?, b"output");
+        fs::remove_dir_all(root)?;
+        Ok(())
+    }
+
+    #[test]
+    fn encoder_flag_selects_default_output_kept_after_cleanup() -> Result<()> {
+        let job_id = format!("cleanup-encoder-output-{}", std::process::id());
+        let root = worker_job_input_dir(&job_id);
+        let _ = fs::remove_dir_all(&root);
+        let input_path = root.join("movie.mkv");
+        let output_path = root.join("movie.x265.mkv");
+        fs::create_dir_all(&root)?;
+        fs::write(&input_path, b"input")?;
+        fs::write(&output_path, b"output")?;
+        let job = local_encode_job(
+            &job_id,
+            root.clone(),
+            input_path.clone(),
+            vec![
+                "encode".into(),
+                "--input".into(),
+                "movie.mkv".into(),
+                "--encoder".into(),
+                "libx265".into(),
+            ],
+            None,
+        );
+
+        cleanup_multiplex_worker_input(&job, &Ok(WorkerJobOutcome::Completed))?;
+
+        assert!(!input_path.exists());
+        assert_eq!(fs::read(&output_path)?, b"output");
+        fs::remove_dir_all(root)?;
+        Ok(())
+    }
+
+    #[test]
+    fn delivery_failure_without_output_flag_preserves_default_file() -> Result<()> {
+        let job_id = format!("cleanup-default-delivery-{}", std::process::id());
+        let root = worker_job_input_dir(&job_id);
+        let _ = fs::remove_dir_all(&root);
+        let input_path = root.join("movie.mkv");
+        let output_path = root.join("movie.av1.mkv");
+        fs::create_dir_all(&root)?;
+        fs::write(&input_path, b"input")?;
+        fs::write(&output_path, b"completed")?;
+        let job = local_encode_job(
+            &job_id,
+            root.clone(),
+            input_path.clone(),
+            vec!["encode".into(), "--input".into(), "movie.mkv".into()],
+            Some(TransferSpec {
+                url: "http://127.0.0.1/upload".into(),
+                auth: TransferAuth {
+                    scheme: "Bearer".into(),
+                    header: "Authorization".into(),
+                    value: "token".into(),
+                },
+            }),
+        );
+
+        cleanup_multiplex_worker_input(
+            &job,
+            &Err(anyhow!(OutputDeliveryFailure).context("exhausted HTTP upload retries")),
+        )?;
+
+        assert!(!input_path.exists());
+        assert_eq!(fs::read(&output_path)?, b"completed");
         fs::remove_dir_all(root)?;
         Ok(())
     }
@@ -7107,6 +7573,146 @@ mod tests {
     }
 
     #[tokio::test(flavor = "current_thread")]
+    async fn restarted_chunk_stream_replaces_partial_input() -> Result<()> {
+        let job_id = format!("restart-chunks-{}", std::process::id());
+        let root = worker_job_input_dir(&job_id);
+        let _ = fs::remove_dir_all(&root);
+        let job = websocket_input_job(&job_id, root.clone(), 8);
+        let (command, mut commands) = mpsc::unbounded_channel();
+        let (output, _outputs) = mpsc::unbounded_channel();
+        command.send(input_chunk(&job_id, 0, 2, 4, 8, b"old!"))?;
+        command.send(input_restart(&job))?;
+        command.send(input_chunk(&job_id, 0, 2, 4, 8, b"new!"))?;
+        command.send(input_chunk(&job_id, 1, 2, 8, 8, b"data"))?;
+
+        assert_eq!(
+            receive_multiplex_input(&job, &mut commands, &output).await?,
+            None
+        );
+        assert_eq!(fs::read(job.input_path())?, b"new!data");
+        assert!(!root.join(".ab-av1-worker.part").exists());
+        fs::remove_dir_all(root)?;
+        Ok(())
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn websocket_resend_assignment_accepts_stream_from_the_start() -> Result<()> {
+        let job_id = format!("resend-chunks-{}", std::process::id());
+        let root = worker_job_input_dir(&job_id);
+        let _ = fs::remove_dir_all(&root);
+        let job = websocket_input_job(&job_id, root.clone(), 8);
+        let (command, mut commands) = mpsc::unbounded_channel();
+        let (output, _outputs) = mpsc::unbounded_channel();
+        let mut jobs = HashMap::from([(
+            job_id.clone(),
+            MultiplexJob {
+                job: job.clone(),
+                command: command.clone(),
+                state: WorkerJobReportState::default(),
+                finished: false,
+                cancelling: false,
+                replacement: None,
+            },
+        )]);
+        let mut pending =
+            HashMap::from([("11".into(), (JobKind::CrfSearch, Some(job_id.clone())))]);
+        command.send(input_chunk(&job_id, 0, 2, 4, 8, b"old!"))?;
+        let text = pull_assignment_reply(11, job.assignment.clone());
+        let mut no_work = HashMap::new();
+        let mut pending_acks = HashMap::new();
+        let mut scheduler = WorkScheduler::new(std::num::NonZeroUsize::new(1).expect("nonzero"));
+        let mut completed_pulls = 0;
+        handle_multiplex_frame(
+            Ok(WorkerFrame::Text(text)),
+            &mut jobs,
+            &mut pending,
+            &mut no_work,
+            &mut pending_acks,
+            &mut scheduler,
+            &output,
+            &mut completed_pulls,
+            None,
+        )?;
+        command.send(input_chunk(&job_id, 0, 2, 4, 8, b"new!"))?;
+        command.send(input_chunk(&job_id, 1, 2, 8, 8, b"data"))?;
+
+        let received = tokio::time::timeout(
+            Duration::from_secs(2),
+            receive_multiplex_input(&job, &mut commands, &output),
+        )
+        .await
+        .expect("restarted websocket input should finish")?;
+        assert_eq!(received, None);
+        assert_eq!(fs::read(job.input_path())?, b"new!data");
+        assert!(!root.join(".ab-av1-worker.part").exists());
+        fs::remove_dir_all(root)?;
+        Ok(())
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn http_resend_assignment_replaces_partial_with_download() -> Result<()> {
+        let body = b"httpbody";
+        let url = serve_http_body(body);
+        let job_id = format!("resend-http-{}", std::process::id());
+        let root = worker_job_input_dir(&job_id);
+        let _ = fs::remove_dir_all(&root);
+        let job = websocket_input_job(&job_id, root.clone(), body.len() as u64);
+        let (command, mut commands) = mpsc::unbounded_channel();
+        let (output, _outputs) = mpsc::unbounded_channel();
+        let mut jobs = HashMap::from([(
+            job_id.clone(),
+            MultiplexJob {
+                job: job.clone(),
+                command: command.clone(),
+                state: WorkerJobReportState::default(),
+                finished: false,
+                cancelling: false,
+                replacement: None,
+            },
+        )]);
+        let mut pending =
+            HashMap::from([("12".into(), (JobKind::CrfSearch, Some(job_id.clone())))]);
+        let mut assignment = job.assignment.clone();
+        assignment.transfer = Some(TransferSpec {
+            url,
+            auth: TransferAuth {
+                scheme: "Bearer".into(),
+                header: "Authorization".into(),
+                value: "download-token".into(),
+            },
+        });
+        command.send(input_chunk(&job_id, 0, 2, 4, body.len() as u64, b"old!"))?;
+        let text = pull_assignment_reply(12, assignment);
+        let mut no_work = HashMap::new();
+        let mut pending_acks = HashMap::new();
+        let mut scheduler = WorkScheduler::new(std::num::NonZeroUsize::new(1).expect("nonzero"));
+        let mut completed_pulls = 0;
+        handle_multiplex_frame(
+            Ok(WorkerFrame::Text(text)),
+            &mut jobs,
+            &mut pending,
+            &mut no_work,
+            &mut pending_acks,
+            &mut scheduler,
+            &output,
+            &mut completed_pulls,
+            None,
+        )?;
+
+        let received = tokio::time::timeout(
+            Duration::from_secs(2),
+            receive_multiplex_input(&job, &mut commands, &output),
+        )
+        .await
+        .expect("HTTP input resend should replace the partial websocket stream")?;
+        assert_eq!(received, None);
+        assert_eq!(fs::read(job.input_path())?, body);
+        assert!(!root.join(".ab-av1-worker.part").exists());
+        fs::remove_dir_all(root)?;
+        Ok(())
+    }
+
+    #[tokio::test(flavor = "current_thread")]
     async fn probe_pause_defers_completion_and_stop_prevents_execution() -> Result<()> {
         let job = probe_phase_job("probe-control");
         let (output, mut outputs) = mpsc::unbounded_channel();
@@ -7174,6 +7780,137 @@ mod tests {
         }))?;
         assert!(matches!(stopped.await?, Err(WorkerJobOutcome::Stopped)));
         Ok(())
+    }
+
+    fn input_chunk(
+        job_id: &str,
+        index: u64,
+        total_chunks: u64,
+        bytes_sent: u64,
+        total_bytes: u64,
+        bytes: &[u8],
+    ) -> JobCommand {
+        JobCommand::TransferChunk(TransferChunk {
+            transfer_id: job_id.into(),
+            video_id: 123,
+            chunk_index: index,
+            total_chunks,
+            bytes_sent,
+            total_bytes,
+            crc32: crc32fast::hash(bytes) as u64,
+            bytes: bytes.to_vec(),
+        })
+    }
+
+    fn input_restart(job: &WorkerJob) -> JobCommand {
+        JobCommand::TransferStarted(TransferStartedPayload {
+            chunk_size_bytes: job.assignment.chunk_size_bytes,
+            size_bytes: job.assignment.size_bytes,
+            source_name: job.assignment.source_name.clone(),
+            status: job.assignment.status.as_str().into(),
+            total_bytes: job.assignment.size_bytes,
+            total_chunks: 2,
+            transfer_id: job.assignment.job_id.clone(),
+            video_id: job.assignment.video_id,
+        })
+    }
+
+    fn websocket_input_job(job_id: &str, root: PathBuf, size_bytes: u64) -> WorkerJob {
+        WorkerJob::new(
+            JobAssignedPayload {
+                active_milliseconds: 0,
+                status: WorkStatus::JobAssigned,
+                job_type: JobKind::CrfSearch,
+                job_id: job_id.into(),
+                video_id: 123,
+                source_name: "movie.mkv".into(),
+                size_bytes,
+                chunk_size_bytes: 4,
+                target_vmaf: 95.0,
+                transfer: None,
+                output_transfer: None,
+                output_shared_path: None,
+                encode_args: Vec::new(),
+                crf_search_args: vec!["crf-search".into(), "--input".into(), "movie.mkv".into()],
+            },
+            root.clone(),
+            root.join("movie.mkv"),
+        )
+    }
+
+    fn local_encode_job(
+        job_id: &str,
+        root: PathBuf,
+        input_path: PathBuf,
+        encode_args: Vec<String>,
+        output_transfer: Option<TransferSpec>,
+    ) -> WorkerJob {
+        WorkerJob::new(
+            JobAssignedPayload {
+                active_milliseconds: 0,
+                status: WorkStatus::JobAssigned,
+                job_type: JobKind::Encode,
+                job_id: job_id.into(),
+                video_id: 123,
+                source_name: "movie.mkv".into(),
+                size_bytes: 5,
+                chunk_size_bytes: 5,
+                target_vmaf: 0.0,
+                transfer: None,
+                output_transfer,
+                output_shared_path: None,
+                encode_args,
+                crf_search_args: Vec::new(),
+            },
+            root,
+            input_path,
+        )
+    }
+
+    fn encode_assignment(job_id: &str, encode_args: Vec<String>) -> JobAssignedPayload {
+        JobAssignedPayload {
+            active_milliseconds: 0,
+            status: WorkStatus::JobAssigned,
+            job_type: JobKind::Encode,
+            job_id: job_id.into(),
+            video_id: 123,
+            source_name: "movie.mkv".into(),
+            size_bytes: 4,
+            chunk_size_bytes: 4,
+            target_vmaf: 95.0,
+            transfer: None,
+            output_transfer: None,
+            output_shared_path: None,
+            encode_args,
+            crf_search_args: Vec::new(),
+        }
+    }
+
+    fn pull_assignment_reply(reference: u64, assignment: JobAssignedPayload) -> String {
+        serde_json::to_string(&ServerFrame::reply(
+            reference,
+            ReplyBody::ok(ServerReply::JobAssigned(assignment)),
+        ))
+        .expect("assignment reply")
+    }
+
+    fn serve_http_body(body: &'static [u8]) -> String {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind http fixture");
+        let address = listener.local_addr().expect("http fixture address");
+        std::thread::spawn(move || {
+            let (mut socket, _) = listener.accept().expect("accept http fixture");
+            let mut buf = [0_u8; 2048];
+            let _ = socket.read(&mut buf);
+            let header = format!(
+                "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                body.len()
+            );
+            socket
+                .write_all(header.as_bytes())
+                .expect("write http header");
+            socket.write_all(body).expect("write http body");
+        });
+        format!("http://{address}/movie.mkv")
     }
 
     fn probe_phase_job(job_id: &str) -> WorkerJob {
