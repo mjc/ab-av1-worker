@@ -1679,26 +1679,7 @@ async fn download_http_once(
     let mut paused = start_paused;
     loop {
         tokio::select! {
-            _ = progress.tick() => {
-                let bytes = received.load(Ordering::Relaxed);
-                let _ = multiplex_event(
-                    output,
-                    &job_id,
-                    ClientEvent::TransferProgress(http_transfer_progress_payload(
-                        &job_id,
-                        job.assignment.video_id,
-                        &job.assignment.source_name,
-                        expected_size,
-                        bytes,
-                        started_at,
-                    )),
-                    "transfer_progress",
-                );
-            }
-            result = &mut copy => {
-                result.context("join HTTP worker input download task")??;
-                return Ok(InputStep::Done(None));
-            }
+            biased;
             command = commands.recv() => match command {
                 Some(JobCommand::Control(control)) => {
                     if let Some(outcome) =
@@ -1721,6 +1702,7 @@ async fn download_http_once(
                     gate.set(ControlState::Stopped);
                     let _ = (&mut copy).await;
                     let _ = fs::remove_file(&part_path);
+                    let _ = fs::remove_file(&input_path);
                     return Ok(InputStep::Http {
                         transfer,
                         size_bytes,
@@ -1747,6 +1729,26 @@ async fn download_http_once(
                     let _ = (&mut copy).await;
                     bail!("worker command channel closed while downloading input");
                 }
+            },
+            _ = progress.tick() => {
+                let bytes = received.load(Ordering::Relaxed);
+                let _ = multiplex_event(
+                    output,
+                    &job_id,
+                    ClientEvent::TransferProgress(http_transfer_progress_payload(
+                        &job_id,
+                        job.assignment.video_id,
+                        &job.assignment.source_name,
+                        expected_size,
+                        bytes,
+                        started_at,
+                    )),
+                    "transfer_progress",
+                );
+            },
+            result = &mut copy => {
+                result.context("join HTTP worker input download task")??;
+                return Ok(InputStep::Done(None));
             }
         }
     }
@@ -3378,9 +3380,7 @@ fn handle_multiplex_frame(
             if let Some(chunk) = decode_binary_worker_push(&bytes)?
                 && let Some(job) = jobs.get(&chunk.transfer_id)
             {
-                job.command
-                    .send(JobCommand::TransferChunk(chunk))
-                    .map_err(|_| anyhow!("worker input command channel closed"))?;
+                let _ = job.command.send(JobCommand::TransferChunk(chunk));
             }
             Ok(true)
         }
@@ -3451,9 +3451,7 @@ fn handle_multiplex_frame(
         }
         WorkerFrame::Push(WorkerPush::Cancel(cancel)) => {
             if let Some(job) = jobs.get(&cancel.job_id) {
-                job.command
-                    .send(JobCommand::Cancel(cancel))
-                    .map_err(|_| anyhow!("worker input command channel closed"))?;
+                let _ = job.command.send(JobCommand::Cancel(cancel));
             }
             Ok(true)
         }
@@ -3471,25 +3469,22 @@ fn handle_multiplex_frame(
                 .collect();
 
             for job in &jobs {
-                job.command
-                    .send(JobCommand::Control(control.clone()))
-                    .map_err(|_| anyhow!("worker control channel closed"))?;
+                let _ = job.command.send(JobCommand::Control(control.clone()));
             }
             Ok(true)
         }
         WorkerFrame::Push(WorkerPush::Started(started)) => {
-            if let Some(job) = jobs.get(&started.transfer_id) {
-                job.command
-                    .send(JobCommand::TransferStarted(started))
-                    .map_err(|_| anyhow!("worker input command channel closed"))?;
+            if let Some(job) = jobs.get_mut(&started.transfer_id) {
+                if !job.finished {
+                    job.job.assignment.transfer = None;
+                }
+                let _ = job.command.send(JobCommand::TransferStarted(started));
             }
             Ok(true)
         }
         WorkerFrame::Push(WorkerPush::TransferFailed(failure)) => {
             if let Some(job) = jobs.get(&failure.job_id) {
-                job.command
-                    .send(JobCommand::TransferFailed(failure))
-                    .map_err(|_| anyhow!("worker input command channel closed"))?;
+                let _ = job.command.send(JobCommand::TransferFailed(failure));
             }
             Ok(true)
         }
@@ -3539,13 +3534,16 @@ fn handle_multiplex_ack(
             .unwrap_or(false)
     {
         if let Some(job) = jobs.get_mut(&ack.job_id) {
-            job.command
+            if job
+                .command
                 .send(JobCommand::Cancel(CancelPayload {
                     job_id: ack.job_id.clone(),
                     reason: "coordinator discarded stale worker attempt".into(),
                 }))
-                .map_err(|_| anyhow!("worker job command channel closed"))?;
-            job.cancelling = true;
+                .is_ok()
+            {
+                job.cancelling = true;
+            }
         }
         pending.retain(|_, (_, resend)| resend.as_deref() != Some(&ack.job_id));
         return Ok(());
@@ -3615,6 +3613,7 @@ async fn replay_multiplex_jobs(
             return false;
         }
         if !job.finished
+            && !job.command.is_closed()
             && !send_multiplex_event(
                 worker,
                 ClientEvent::JobActive(ActiveJobPayload {
@@ -3657,7 +3656,10 @@ async fn replay_multiplex_jobs(
         if !replay_multiplex_state(worker, &job.state, job_id, pending_acks).await {
             return false;
         }
-        if !job.finished && !job.job.input_path().exists() && job.job.assignment.transfer.is_none()
+        if !job.finished
+            && !job.command.is_closed()
+            && !job.job.input_path().exists()
+            && job.job.assignment.transfer.is_none()
         {
             if job.command.send(websocket_input_restart(&job.job)).is_err() {
                 continue;
@@ -4223,7 +4225,10 @@ mod tests {
     use serde_json::{Value, json};
     use std::{
         io::{Read, Write},
-        sync::Arc,
+        sync::{
+            Arc,
+            atomic::{AtomicBool, Ordering},
+        },
     };
     use tokio::net::TcpListener;
     use tokio_tungstenite::{accept_async, tungstenite::Message};
@@ -4977,6 +4982,145 @@ mod tests {
         Ok(())
     }
 
+    #[test]
+    fn discarded_ack_on_a_closed_channel_keeps_the_session() -> Result<()> {
+        let (command, receiver) = mpsc::unbounded_channel();
+        drop(receiver);
+        let mut jobs = HashMap::from([(
+            "encode-dead".into(),
+            MultiplexJob {
+                job: missing_input_job("encode-dead"),
+                command,
+                state: WorkerJobReportState::default(),
+                finished: false,
+                cancelling: false,
+                replacement: None,
+            },
+        )]);
+        let mut pending =
+            HashMap::from([("9".into(), (JobKind::Encode, Some("encode-dead".into())))]);
+
+        handle_multiplex_ack(
+            &PendingEventAck::new("encode-dead", "job_active"),
+            &json!({
+                "accepted": false,
+                "discarded": true,
+                "reason": "stale_worker_attempt"
+            }),
+            &mut jobs,
+            &mut pending,
+        )?;
+
+        assert!(
+            jobs.get("encode-dead")
+                .is_some_and(|job| !job.cancelling && !job.finished),
+            "a missed cancel must not hide the attempt's real result"
+        );
+        assert!(
+            pending.is_empty(),
+            "a dead attempt must not keep a queued resend"
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn closed_input_channel_does_not_drop_the_session() -> Result<()> {
+        let (closed, closed_receiver) = mpsc::unbounded_channel();
+        drop(closed_receiver);
+        let (open, mut open_commands) = mpsc::unbounded_channel();
+        let closed_job = missing_input_job("closed-job");
+        let open_job = missing_input_job("open-job");
+        let mut jobs = HashMap::from([
+            (
+                "closed-job".into(),
+                MultiplexJob {
+                    job: closed_job.clone(),
+                    command: closed,
+                    state: WorkerJobReportState::default(),
+                    finished: false,
+                    cancelling: false,
+                    replacement: None,
+                },
+            ),
+            (
+                "open-job".into(),
+                MultiplexJob {
+                    job: open_job,
+                    command: open,
+                    state: WorkerJobReportState::default(),
+                    finished: false,
+                    cancelling: false,
+                    replacement: None,
+                },
+            ),
+        ]);
+        jobs.get_mut("closed-job")
+            .expect("closed job")
+            .job
+            .assignment
+            .transfer = Some(download_transfer("http://127.0.0.1/movie.mkv"));
+        let mut pending = HashMap::new();
+        let mut no_work = HashMap::new();
+        let mut pending_acks = HashMap::new();
+        let mut scheduler = WorkScheduler::new(std::num::NonZeroUsize::new(1).expect("nonzero"));
+        let (output, _) = mpsc::unbounded_channel();
+        let mut completed_pulls = 0;
+        let frames = [
+            WorkerFrame::Push(WorkerPush::Started(started_payload(&closed_job))),
+            WorkerFrame::Push(WorkerPush::Cancel(CancelPayload {
+                job_id: "closed-job".into(),
+                reason: "stop".into(),
+            })),
+            WorkerFrame::Push(WorkerPush::TransferFailed(TransferFailurePayload {
+                job_id: "closed-job".into(),
+                stage: TransferStage::ReceiveChunk,
+                retriable: true,
+                reason: "reset".into(),
+            })),
+            WorkerFrame::Push(WorkerPush::Control(ControlPayload {
+                action: ControlAction::Pause,
+                video_id: None,
+                job_id: None,
+                command_id: Some("pause-open".into()),
+            })),
+            WorkerFrame::Binary(phoenix_binary_frame(
+                "1",
+                CRF_SEARCH_TOPIC,
+                "transfer_chunk",
+                &binary_transfer_chunk_frame("closed-job", 123, 0, 1, 4, 4, b"data"),
+            )),
+        ];
+
+        for frame in frames {
+            assert!(
+                handle_multiplex_frame(
+                    Ok(frame),
+                    &mut jobs,
+                    &mut pending,
+                    &mut no_work,
+                    &mut pending_acks,
+                    &mut scheduler,
+                    &output,
+                    &mut completed_pulls,
+                    None,
+                )?,
+                "a closed command channel must leave the session up"
+            );
+        }
+
+        assert!(matches!(
+            open_commands.try_recv(),
+            Ok(JobCommand::Control(_))
+        ));
+        assert!(jobs.contains_key("open-job"));
+        assert!(
+            jobs.get("closed-job")
+                .is_some_and(|job| !job.cancelling && job.job.assignment.transfer.is_none()),
+            "a chunk-stream push replaces a stored HTTP transfer even if that task has exited"
+        );
+        Ok(())
+    }
+
     #[tokio::test(flavor = "current_thread")]
     async fn discarded_attempt_reserves_job_id_until_task_finishes() -> Result<()> {
         tokio::task::LocalSet::new()
@@ -5283,6 +5427,151 @@ mod tests {
         ));
         assert!(cancel_commands.try_recv().is_err());
         Ok(())
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn chunk_stream_clears_the_http_transfer_used_on_reconnect() -> Result<()> {
+        let job = missing_input_job("chunk-switch");
+        let (command, _commands) = mpsc::unbounded_channel();
+        let mut stored = job.clone();
+        stored.assignment.transfer = Some(download_transfer("http://127.0.0.1/movie.mkv"));
+        let mut jobs = HashMap::from([(
+            "chunk-switch".into(),
+            MultiplexJob {
+                job: stored,
+                command,
+                state: WorkerJobReportState::default(),
+                finished: false,
+                cancelling: false,
+                replacement: None,
+            },
+        )]);
+        let mut pending = HashMap::new();
+        let mut no_work = HashMap::new();
+        let mut pending_acks = HashMap::new();
+        let mut scheduler = WorkScheduler::new(std::num::NonZeroUsize::new(1).expect("nonzero"));
+        let (output, _) = mpsc::unbounded_channel();
+        let mut completed_pulls = 0;
+
+        assert!(handle_multiplex_frame(
+            Ok(WorkerFrame::Push(WorkerPush::Started(started_payload(
+                &job
+            )))),
+            &mut jobs,
+            &mut pending,
+            &mut no_work,
+            &mut pending_acks,
+            &mut scheduler,
+            &output,
+            &mut completed_pulls,
+            None,
+        )?);
+        assert!(
+            jobs.get("chunk-switch")
+                .is_some_and(|job| job.job.assignment.transfer.is_none()),
+            "a chunk stream must clear the stored HTTP transfer before reconnect"
+        );
+
+        let frames = replay_frames(&jobs).await?;
+        let text = frames.join("\n");
+        assert!(
+            text.contains("transfer_failed") && text.contains("pull_work"),
+            "reconnect must request the chunk stream that replaced the HTTP download: {text}"
+        );
+        Ok(())
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn replay_does_not_announce_an_attempt_whose_task_exited() -> Result<()> {
+        let (open_command, mut open_commands) = mpsc::unbounded_channel();
+        let (dead_command, dead_commands) = mpsc::unbounded_channel();
+        drop(dead_commands);
+        let jobs = HashMap::from([
+            (
+                "replay-open".into(),
+                MultiplexJob {
+                    job: missing_input_job("replay-open"),
+                    command: open_command,
+                    state: WorkerJobReportState::default(),
+                    finished: false,
+                    cancelling: false,
+                    replacement: None,
+                },
+            ),
+            (
+                "replay-dead".into(),
+                MultiplexJob {
+                    job: missing_input_job("replay-dead"),
+                    command: dead_command,
+                    state: WorkerJobReportState::default(),
+                    finished: false,
+                    cancelling: false,
+                    replacement: None,
+                },
+            ),
+        ]);
+
+        let frames = replay_frames(&jobs).await?;
+        let text = frames.join("\n");
+        assert!(
+            text.contains("replay-open") && text.contains("job_active"),
+            "a live attempt is still announced: {text}"
+        );
+        assert!(
+            frames.iter().all(|frame| {
+                !frame.contains("replay-dead")
+                    || (frame.contains("job_timing")
+                        && !frame.contains("job_active")
+                        && !frame.contains("transfer_failed")
+                        && !frame.contains("pull_work"))
+            }),
+            "an attempt whose task has exited must not be announced again: {text}"
+        );
+        assert!(
+            jobs.get("replay-dead").is_some_and(|job| !job.cancelling),
+            "a closed command channel is not a discarded attempt"
+        );
+        assert!(matches!(
+            open_commands.try_recv(),
+            Ok(JobCommand::TransferStarted(_))
+        ));
+        Ok(())
+    }
+
+    async fn replay_frames(jobs: &HashMap<String, MultiplexJob>) -> Result<Vec<String>> {
+        let (listener, address) = FakeCoordinator::bind("127.0.0.1:0").await?;
+        let server = tokio::spawn(async move {
+            let (stream, _) = listener.accept().await.expect("accept connection");
+            let socket = accept_async(stream).await.expect("accept websocket");
+            let (mut writer, mut reader) = socket.split();
+            expect_join(&mut reader).await;
+            send_join_reply(&mut writer).await;
+            expect_announce(&mut reader, 1).await;
+            send_announce_reply(&mut writer).await;
+            let mut frames = Vec::new();
+            while let Some(message) = reader.next().await {
+                let Ok(Message::Text(text)) = message else {
+                    continue;
+                };
+                frames.push(text.to_string());
+            }
+            frames
+        });
+        let config = FakeCoordinator {
+            address,
+            server: tokio::spawn(async {}),
+        }
+        .worker_config(WorkerTestConfig::continuous());
+        let connected = ConnectedWorker::connect(&config).await?;
+        let mut worker = MultiplexedWorker::from_connected(connected);
+        let mut pending = HashMap::new();
+        let mut pending_acks = HashMap::new();
+        assert!(
+            replay_multiplex_jobs(&mut worker, jobs, &mut pending, &mut pending_acks).await,
+            "replay must keep the socket open"
+        );
+        drop(worker);
+        Ok(server.await.expect("replay server"))
     }
 
     #[test]
@@ -8202,6 +8491,238 @@ mod tests {
     }
 
     #[tokio::test(flavor = "current_thread")]
+    async fn queued_http_replacement_replaces_a_finished_copy() -> Result<()> {
+        let mut observed = 0;
+        for trial in 0..24 {
+            if finished_copy_replacement(trial).await? {
+                observed += 1;
+            }
+            if observed == 8 {
+                break;
+            }
+        }
+        assert!(
+            observed == 8,
+            "queued the replacement beside a finished copy {observed} times"
+        );
+        Ok(())
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn queued_chunk_stream_replaces_a_finished_http_copy() -> Result<()> {
+        let mut observed = 0;
+        for trial in 0..24 {
+            if finished_copy_chunk_stream(trial).await? {
+                observed += 1;
+            }
+            if observed == 16 {
+                break;
+            }
+        }
+        assert!(
+            observed == 16,
+            "queued the chunk stream beside a finished copy {observed} times"
+        );
+        Ok(())
+    }
+
+    async fn finished_copy_replacement(trial: usize) -> Result<bool> {
+        let old_body = b"old-body".to_vec();
+        let new_body = b"new-body".to_vec();
+        let saw_old = Arc::new(AtomicBool::new(false));
+        let job_id = format!("finished-copy-{trial}-{}", std::process::id());
+        let root = worker_job_input_dir(&job_id);
+        let _ = fs::remove_dir_all(&root);
+        let accepted = Arc::new(AtomicBool::new(false));
+        let accepted_on_request = Arc::clone(&accepted);
+        let old_server = HttpFixture::spawn_held(old_body.clone(), move || {
+            accepted_on_request.store(true, Ordering::Release);
+        });
+        let job = http_download_job(
+            &job_id,
+            root.clone(),
+            old_body.len() as u64,
+            &old_server.url(),
+        );
+        let input_path = job.input_path().to_path_buf();
+        let watched = input_path.clone();
+        let saw_old_on_request = Arc::clone(&saw_old);
+        let new_server = HttpFixture::spawn(new_body.clone(), move || {
+            if fs::read(&watched).ok().as_deref() == Some(b"old-body".as_slice()) {
+                saw_old_on_request.store(true, Ordering::Relaxed);
+            }
+        });
+        let replacement = download_transfer(&new_server.url());
+        let (command, mut commands) = mpsc::unbounded_channel();
+        let (output, _) = mpsc::unbounded_channel();
+        let transfer = job
+            .assignment
+            .transfer
+            .clone()
+            .expect("original HTTP transfer");
+        let download = tokio::time::timeout(
+            Duration::from_secs(2),
+            download_multiplex_input(
+                &job,
+                &transfer,
+                old_body.len() as u64,
+                &mut commands,
+                &output,
+                false,
+            ),
+        );
+        tokio::pin!(download);
+        loop {
+            if accepted.load(Ordering::Acquire) {
+                break;
+            }
+            tokio::select! {
+                biased;
+                _ = tokio::time::sleep(Duration::from_millis(1)) => {}
+                finished = &mut download => {
+                    let _ = finished;
+                    let _ = fs::remove_dir_all(&root);
+                    return Ok(false);
+                }
+            }
+        }
+        let waiter_path = input_path.clone();
+        let waiter_command = command.clone();
+        let waiter_replacement = replacement.clone();
+        let waiter_size = new_body.len() as u64;
+        let waiter = std::thread::spawn(move || {
+            let deadline = Instant::now() + Duration::from_secs(2);
+            while !waiter_path.exists() {
+                if Instant::now() >= deadline {
+                    return false;
+                }
+                std::thread::sleep(Duration::from_millis(1));
+            }
+            waiter_command
+                .send(JobCommand::ReplaceHttpInput {
+                    transfer: waiter_replacement,
+                    size_bytes: waiter_size,
+                })
+                .is_ok()
+        });
+        // The runtime stays blocked in this join, so the download is not polled
+        // again until the finished copy and the replacement are both ready.
+        old_server.release();
+        let sent = waiter.join().expect("replacement waiter");
+        if !sent {
+            let _ = fs::remove_dir_all(&root);
+            return Ok(false);
+        }
+        let finished = (&mut download).await;
+        let received = finished
+            .expect("a finished copy with a queued replacement")
+            .expect("the replacement download");
+        assert_eq!(received, None);
+        assert_eq!(
+            fs::read(&input_path)?,
+            new_body,
+            "trial {trial} kept the finished HTTP copy"
+        );
+        assert!(
+            !saw_old.load(Ordering::Relaxed),
+            "trial {trial} left the finished copy in place while fetching its replacement"
+        );
+        fs::remove_dir_all(root)?;
+        Ok(true)
+    }
+
+    async fn finished_copy_chunk_stream(trial: usize) -> Result<bool> {
+        let old_body = b"old-body".to_vec();
+        let job_id = format!("finished-chunks-{trial}-{}", std::process::id());
+        let root = worker_job_input_dir(&job_id);
+        let _ = fs::remove_dir_all(&root);
+        let accepted = Arc::new(AtomicBool::new(false));
+        let accepted_on_request = Arc::clone(&accepted);
+        let old_server = HttpFixture::spawn_held(old_body.clone(), move || {
+            accepted_on_request.store(true, Ordering::Release);
+        });
+        let job = http_download_job(
+            &job_id,
+            root.clone(),
+            old_body.len() as u64,
+            &old_server.url(),
+        );
+        let input_path = job.input_path().to_path_buf();
+        let (command, mut commands) = mpsc::unbounded_channel();
+        let (output, _) = mpsc::unbounded_channel();
+        let transfer = job
+            .assignment
+            .transfer
+            .clone()
+            .expect("original HTTP transfer");
+        let download = tokio::time::timeout(
+            Duration::from_secs(2),
+            download_multiplex_input(
+                &job,
+                &transfer,
+                old_body.len() as u64,
+                &mut commands,
+                &output,
+                false,
+            ),
+        );
+        tokio::pin!(download);
+        loop {
+            if accepted.load(Ordering::Acquire) {
+                break;
+            }
+            tokio::select! {
+                biased;
+                _ = tokio::time::sleep(Duration::from_millis(1)) => {}
+                finished = &mut download => {
+                    let _ = finished;
+                    let _ = fs::remove_dir_all(&root);
+                    return Ok(false);
+                }
+            }
+        }
+        let waiter_path = input_path.clone();
+        let waiter_command = command.clone();
+        let waiter_job = job.clone();
+        let waiter_job_id = job_id.clone();
+        let waiter = std::thread::spawn(move || {
+            let deadline = Instant::now() + Duration::from_secs(2);
+            while !waiter_path.exists() {
+                if Instant::now() >= deadline {
+                    return false;
+                }
+                std::thread::sleep(Duration::from_millis(1));
+            }
+            waiter_command.send(input_restart(&waiter_job)).is_ok()
+                && waiter_command
+                    .send(input_chunk(&waiter_job_id, 0, 2, 4, 8, b"new!"))
+                    .is_ok()
+                && waiter_command
+                    .send(input_chunk(&waiter_job_id, 1, 2, 8, 8, b"data"))
+                    .is_ok()
+        });
+        old_server.release();
+        let sent = waiter.join().expect("chunk waiter");
+        if !sent {
+            let _ = fs::remove_dir_all(&root);
+            return Ok(false);
+        }
+        let finished = (&mut download).await;
+        let received = finished
+            .expect("a finished copy with a queued chunk stream")
+            .expect("the chunk stream");
+        assert_eq!(received, None);
+        assert_eq!(
+            fs::read(&input_path)?,
+            b"new!data",
+            "trial {trial} kept the finished HTTP copy"
+        );
+        assert!(!root.join(".ab-av1-http.part").exists());
+        fs::remove_dir_all(root)?;
+        Ok(true)
+    }
+
+    #[tokio::test(flavor = "current_thread")]
     async fn probe_pause_defers_completion_and_stop_prevents_execution() -> Result<()> {
         let job = probe_phase_job("probe-control");
         let (output, mut outputs) = mpsc::unbounded_channel();
@@ -8292,16 +8813,55 @@ mod tests {
     }
 
     fn input_restart(job: &WorkerJob) -> JobCommand {
-        JobCommand::TransferStarted(TransferStartedPayload {
-            chunk_size_bytes: job.assignment.chunk_size_bytes,
+        JobCommand::TransferStarted(started_payload(job))
+    }
+
+    fn started_payload(job: &WorkerJob) -> TransferStartedPayload {
+        let chunk_size = job.assignment.chunk_size_bytes.max(1);
+        TransferStartedPayload {
+            chunk_size_bytes: chunk_size,
             size_bytes: job.assignment.size_bytes,
             source_name: job.assignment.source_name.clone(),
             status: job.assignment.status.as_str().into(),
             total_bytes: job.assignment.size_bytes,
-            total_chunks: 2,
+            total_chunks: job.assignment.size_bytes.div_ceil(chunk_size),
             transfer_id: job.assignment.job_id.clone(),
             video_id: job.assignment.video_id,
-        })
+        }
+    }
+
+    fn download_transfer(url: &str) -> TransferSpec {
+        TransferSpec {
+            url: url.to_owned(),
+            auth: TransferAuth {
+                scheme: "Bearer".into(),
+                header: "Authorization".into(),
+                value: "download-token".into(),
+            },
+        }
+    }
+
+    fn http_download_job(job_id: &str, root: PathBuf, size_bytes: u64, url: &str) -> WorkerJob {
+        WorkerJob::new(
+            JobAssignedPayload {
+                active_milliseconds: 0,
+                status: WorkStatus::JobAssigned,
+                job_type: JobKind::CrfSearch,
+                job_id: job_id.into(),
+                video_id: 123,
+                source_name: "movie.mkv".into(),
+                size_bytes,
+                chunk_size_bytes: 4,
+                target_vmaf: 95.0,
+                transfer: Some(download_transfer(url)),
+                output_transfer: None,
+                output_shared_path: None,
+                encode_args: Vec::new(),
+                crf_search_args: Vec::new(),
+            },
+            root.clone(),
+            root.join("movie.mkv"),
+        )
     }
 
     fn missing_input_job(job_id: &str) -> WorkerJob {
@@ -8390,6 +8950,75 @@ mod tests {
             ReplyBody::ok(ServerReply::JobAssigned(assignment)),
         ))
         .expect("assignment reply")
+    }
+
+    struct HttpFixture {
+        address: std::net::SocketAddr,
+        release: Arc<(std::sync::Mutex<bool>, std::sync::Condvar)>,
+        thread: Option<std::thread::JoinHandle<()>>,
+    }
+
+    impl HttpFixture {
+        fn spawn(body: Vec<u8>, on_request: impl Fn() + Send + 'static) -> Self {
+            Self::spawn_inner(body, on_request, false)
+        }
+
+        fn spawn_held(body: Vec<u8>, on_request: impl Fn() + Send + 'static) -> Self {
+            Self::spawn_inner(body, on_request, true)
+        }
+
+        fn spawn_inner(body: Vec<u8>, on_request: impl Fn() + Send + 'static, held: bool) -> Self {
+            let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind http fixture");
+            let address = listener.local_addr().expect("http fixture address");
+            let release = Arc::new((std::sync::Mutex::new(false), std::sync::Condvar::new()));
+            let release_for_thread = Arc::clone(&release);
+            let thread = std::thread::spawn(move || {
+                let Ok((mut socket, _)) = listener.accept() else {
+                    return;
+                };
+                let mut buf = [0_u8; 2048];
+                let _ = socket.read(&mut buf);
+                on_request();
+                if held {
+                    let (lock, changed) = &*release_for_thread;
+                    let mut ready = lock.lock().expect("http fixture release lock");
+                    while !*ready {
+                        ready = changed.wait(ready).expect("http fixture release wait");
+                    }
+                }
+                let header = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                    body.len()
+                );
+                let _ = socket.write_all(header.as_bytes());
+                let _ = socket.write_all(&body);
+            });
+            Self {
+                address,
+                release,
+                thread: Some(thread),
+            }
+        }
+
+        fn url(&self) -> String {
+            format!("http://{}/movie.mkv", self.address)
+        }
+
+        fn release(&self) {
+            let (lock, changed) = &*self.release;
+            *lock.lock().expect("http fixture release lock") = true;
+            changed.notify_all();
+        }
+    }
+
+    impl Drop for HttpFixture {
+        fn drop(&mut self) {
+            self.release();
+            let _ = std::net::TcpStream::connect_timeout(&self.address, Duration::from_millis(50));
+            if let Some(thread) = self.thread.take() {
+                let _ = thread.join();
+            }
+        }
     }
 
     fn serve_http_body(body: &'static [u8]) -> String {
