@@ -2819,9 +2819,29 @@ fn http_transfer_progress_payload(
     }
 }
 
-pub async fn worker(config: WorkerConfig) -> Result<()> {
+async fn wait_for_shutdown(shutdown: &mut tokio::sync::watch::Receiver<Option<&'static str>>) -> &'static str {
+    loop {
+        if let Some(reason) = *shutdown.borrow() {
+            return reason;
+        }
+        if shutdown.changed().await.is_err() {
+            std::future::pending::<()>().await;
+        }
+    }
+}
+
+pub async fn worker(
+    config: WorkerConfig,
+    mut shutdown: tokio::sync::watch::Receiver<Option<&'static str>>,
+) -> Result<()> {
     if config.once {
-        let session = run_worker_session(&config).await?;
+        let session = tokio::select! {
+            result = run_worker_session(&config) => result?,
+            reason = wait_for_shutdown(&mut shutdown) => {
+                info!(signal = reason, "worker shutting down cleanly");
+                return Ok(());
+            }
+        };
         println!(
             "connected worker {} via {} and received {}",
             session.assigned_worker_id, session.negotiated_protocol_version, session.work_status
@@ -2829,24 +2849,43 @@ pub async fn worker(config: WorkerConfig) -> Result<()> {
         return Ok(());
     }
 
-    run_worker_until(&config, WorkerRuntime::default()).await?;
+    run_worker_until_with_shutdown(&config, WorkerRuntime::default(), shutdown).await?;
     Ok(())
 }
 
+#[cfg(test)]
 async fn run_worker_until(config: &WorkerConfig, runtime: WorkerRuntime) -> Result<()> {
+    let (_tx, rx) = tokio::sync::watch::channel(None);
+    run_worker_until_with_shutdown(config, runtime, rx).await
+}
+
+async fn run_worker_until_with_shutdown(
+    config: &WorkerConfig,
+    runtime: WorkerRuntime,
+    mut shutdown: tokio::sync::watch::Receiver<Option<&'static str>>,
+) -> Result<()> {
     let mut completed_pulls = 0usize;
     let mut reconnect_backoff =
         ReconnectBackoff::new(runtime.reconnect_base_delay, runtime.reconnect_max_delay);
 
     loop {
-        match run_connected_worker(config, runtime, &mut completed_pulls).await {
+        if shutdown.borrow().is_some() {
+            return Ok(());
+        }
+        match run_connected_worker(config, runtime, &mut completed_pulls, &mut shutdown).await {
             Ok(()) => {
                 reconnect_backoff.reset();
                 return Ok(());
             }
             Err(error) => {
+                if shutdown.borrow().is_some() {
+                    return Ok(());
+                }
                 eprintln!("worker connection lost: {error:#}");
-                tokio::time::sleep(reconnect_backoff.next_delay()).await;
+                tokio::select! {
+                    _ = tokio::time::sleep(reconnect_backoff.next_delay()) => {}
+                    _ = wait_for_shutdown(&mut shutdown) => return Ok(()),
+                }
             }
         }
     }
@@ -2856,16 +2895,24 @@ async fn run_connected_worker(
     config: &WorkerConfig,
     runtime: WorkerRuntime,
     completed_pulls: &mut usize,
+    shutdown: &mut tokio::sync::watch::Receiver<Option<&'static str>>,
 ) -> Result<()> {
-    run_multiplexed_worker(config, runtime, completed_pulls).await
+    run_multiplexed_worker(config, runtime, completed_pulls, shutdown).await
 }
 
 async fn run_multiplexed_worker(
     config: &WorkerConfig,
     runtime: WorkerRuntime,
     completed_pulls: &mut usize,
+    shutdown: &mut tokio::sync::watch::Receiver<Option<&'static str>>,
 ) -> Result<()> {
-    let connected = ConnectedWorker::connect(config).await?;
+    let connected = tokio::select! {
+        result = ConnectedWorker::connect(config) => result?,
+        reason = wait_for_shutdown(shutdown) => {
+            info!(signal = reason, "worker shutting down cleanly");
+            return Ok(());
+        }
+    };
     let capacity = WorkerCapacity::detect(config.worker_mode, config.max_active_jobs);
     info!(
         worker_id = %connected.assigned_worker_id,
@@ -2948,7 +2995,22 @@ async fn run_multiplexed_worker(
                     }
                     _ = reconnect.tick() => {
                         no_work.clear();
-                }
+                    }
+                    reason = wait_for_shutdown(shutdown) => {
+                        info!(signal = reason, active_jobs = jobs.len(), "worker shutting down cleanly");
+                        cancel_and_drain_jobs(
+                            &mut jobs,
+                            &mut pending,
+                            &mut outputs,
+                            &mut scheduler,
+                            &output,
+                            config.local_path.as_deref(),
+                            &format!("worker shutting down on {reason}"),
+                            true,
+                        )
+                        .await?;
+                        return Ok(());
+                    }
             }
         }
 
@@ -3015,6 +3077,21 @@ async fn run_multiplexed_worker(
                     )
                     .await?;
                     bail!("coordinator unavailable until worker job lease expired");
+                }
+                reason = wait_for_shutdown(shutdown) => {
+                    info!(signal = reason, active_jobs = jobs.len(), "worker shutting down cleanly while offline");
+                    cancel_and_drain_jobs(
+                        &mut jobs,
+                        &mut pending,
+                        &mut outputs,
+                        &mut scheduler,
+                        &output,
+                        config.local_path.as_deref(),
+                        &format!("worker shutting down on {reason}"),
+                        true,
+                    )
+                    .await?;
+                    return Ok(());
                 }
             }
         }
@@ -3113,17 +3190,42 @@ async fn expire_offline_jobs(
     output: &UnboundedSender<MultiplexOutput>,
     local_path: Option<&Path>,
 ) -> Result<()> {
+    cancel_and_drain_jobs(
+        jobs,
+        pending,
+        outputs,
+        scheduler,
+        output,
+        local_path,
+        "worker job lease expired while coordinator was unavailable",
+        false,
+    )
+    .await
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn cancel_and_drain_jobs(
+    jobs: &mut HashMap<String, MultiplexJob>,
+    pending: &mut HashMap<String, (JobKind, Option<String>)>,
+    outputs: &mut UnboundedReceiver<MultiplexOutput>,
+    scheduler: &mut WorkScheduler,
+    output: &UnboundedSender<MultiplexOutput>,
+    local_path: Option<&Path>,
+    reason: &str,
+    ignore_closed_channel: bool,
+) -> Result<()> {
     for job in jobs.values_mut() {
         job.replacement = None;
     }
     for (job_id, job) in &*jobs {
         if !job.finished {
-            job.command
-                .send(JobCommand::Cancel(CancelPayload {
-                    job_id: job_id.clone(),
-                    reason: "worker job lease expired while coordinator was unavailable".into(),
-                }))
-                .map_err(|_| anyhow!("worker job {job_id} command channel closed"))?;
+            let send_result = job.command.send(JobCommand::Cancel(CancelPayload {
+                job_id: job_id.clone(),
+                reason: reason.into(),
+            }));
+            if !ignore_closed_channel && send_result.is_err() {
+                bail!("worker job {job_id} command channel closed");
+            }
         }
     }
 
@@ -3131,7 +3233,7 @@ async fn expire_offline_jobs(
         let item = outputs
             .recv()
             .await
-            .context("worker output channel closed while expiring offline jobs")?;
+            .context("worker output channel closed while draining jobs")?;
         handle_multiplex_output_offline(item, jobs, pending, scheduler, output, local_path)?;
     }
 

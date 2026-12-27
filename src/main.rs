@@ -52,6 +52,7 @@ async fn main() {
     let action = Command::parse();
     let keep = action.keep_temp_files();
     let is_worker = matches!(action, Command::Worker(_));
+    let (shutdown_tx, shutdown_rx) = tokio::sync::watch::channel(None);
 
     let local = tokio::task::LocalSet::new();
     let command = local.run_until(match action {
@@ -72,15 +73,33 @@ async fn main() {
         }
         Command::Worker(args) => async move {
             let config = command::worker::WorkerConfig::try_from(args)?;
-            command::worker(config).await
+            command::worker(config, shutdown_rx).await
         }
         .boxed_local(),
         Command::PrintCompletions(args) => return command::print_completions(args.into()),
     });
 
-    let out = tokio::select! {
-        r = command => r,
-        reason = shutdown_signal(is_worker) => shutdown_outcome(is_worker, reason),
+    let out = if is_worker {
+        tokio::pin!(command);
+        tokio::select! {
+            r = &mut command => r,
+            reason = shutdown_signal(true) => {
+                let _ = shutdown_tx.send(Some(reason));
+                let _ = shutdown_outcome(true, reason);
+                tokio::select! {
+                    r = &mut command => r,
+                    second = shutdown_signal(true) => {
+                        tracing::warn!(signal = second, "second shutdown signal received; forcing exit");
+                        Ok(())
+                    }
+                }
+            }
+        }
+    } else {
+        tokio::select! {
+            r = command => r,
+            reason = shutdown_signal(false) => shutdown_outcome(false, reason),
+        }
     };
     drop(local);
 
