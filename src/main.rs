@@ -51,6 +51,7 @@ async fn main() {
 
     let action = Command::parse();
     let keep = action.keep_temp_files();
+    let is_worker = matches!(action, Command::Worker(_));
 
     let local = tokio::task::LocalSet::new();
     let command = local.run_until(match action {
@@ -79,7 +80,7 @@ async fn main() {
 
     let out = tokio::select! {
         r = command => r,
-        _ = signal::ctrl_c() => Err(anyhow!("ctrl_c")),
+        reason = shutdown_signal(is_worker) => shutdown_outcome(is_worker, reason),
     };
     drop(local);
 
@@ -89,6 +90,38 @@ async fn main() {
     if let Err(err) = out {
         eprintln!("Error: {err}");
         std::process::exit(FAILURE_EXIT_CODE);
+    }
+}
+
+async fn shutdown_signal(is_worker: bool) -> &'static str {
+    #[cfg(unix)]
+    if is_worker {
+        let mut sigterm =
+            signal::unix::signal(signal::unix::SignalKind::terminate()).ok();
+        return tokio::select! {
+            _ = signal::ctrl_c() => "SIGINT",
+            _ = async {
+                match sigterm.as_mut() {
+                    Some(stream) => {
+                        stream.recv().await;
+                    }
+                    None => std::future::pending::<()>().await,
+                }
+            } => "SIGTERM",
+        };
+    }
+
+    let _ = is_worker;
+    let _ = signal::ctrl_c().await;
+    "ctrl_c"
+}
+
+fn shutdown_outcome(is_worker: bool, reason: &str) -> anyhow::Result<()> {
+    if is_worker {
+        tracing::info!(signal = reason, "worker shutting down cleanly");
+        Ok(())
+    } else {
+        Err(anyhow!("{reason}"))
     }
 }
 
@@ -112,6 +145,18 @@ impl Command {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn worker_shutdown_signal_returns_ok() {
+        assert!(shutdown_outcome(true, "SIGINT").is_ok());
+        assert!(shutdown_outcome(true, "SIGTERM").is_ok());
+    }
+
+    #[test]
+    fn non_worker_shutdown_signal_returns_ctrl_c_error() {
+        let err = shutdown_outcome(false, "ctrl_c").expect_err("non-worker ctrl_c must fail");
+        assert_eq!(err.to_string(), "ctrl_c");
+    }
 
     #[test]
     fn command_parse_routes_sample_encode_subcommand() {
